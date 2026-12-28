@@ -1,0 +1,31 @@
+# Python / Virtualenv
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Secrets & local config
+.env
+.env.local
+data/config.json
+data/custom_commands.json
+data/portal_token.json
+Launch_JARVIS.bat
+
+# Runtime logs, recordings & conversation history
+data/logs/*
+!data/logs/.gitkeep
+data/conversations/*
+!data/conversations/.gitkeep
+data/models/*
+!data/models/.gitkeep
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

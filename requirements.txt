@@ -1,0 +1,26 @@
+# --- Phase 1: Futuristic PySide6 Dashboard & System Telemetry ---
+PySide6>=6.7,<6.10
+psutil>=5.9
+python-dotenv>=1.0
+pytest>=8.0
+
+# --- Phase 2: LangChain AI Brain (Ollama + Optional Gemini) ---
+langchain-core>=0.3,<2.0
+langchain-ollama>=0.2,<2.0
+langchain-google-genai>=2.0,<5.0
+
+# --- Phase 3: Voice Recognition (STT) & Local Neural Speech (TTS) ---
+faster-whisper>=1.1,<2.0
+piper-tts>=1.2,<2.0
+numpy>=1.26,<3.0
+
+# --- Phase 4: Wake Word Detection (ONNX Runtime; cross-platform Linux + Windows) ---
+onnxruntime>=1.17
+scipy>=1.11
+scikit-learn>=1.3
+# Install openwakeword cleanly with --no-deps on Python 3.12 (uses onnxruntime instead of tflite-runtime):
+#   pip install --no-deps "openwakeword>=0.6.0"
+
+# --- Phase 5: Vision & Hand Gesture Control ---
+opencv-python>=4.9,<5.0
+mediapipe>=0.10.14
