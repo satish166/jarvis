@@ -375,6 +375,7 @@ def test_mobile_webapp_and_android_companion_assets_exist():
         "android_companion/app/src/main/java/com/jarvis/mobile/JarvisAccessibilityService.kt",
         "android_companion/app/src/main/java/com/jarvis/mobile/JarvisBridgeClient.kt",
         "android_companion/app/src/main/java/com/jarvis/mobile/JarvisBootAndUnlockReceiver.kt",
+        "android_companion/app/src/main/java/com/jarvis/mobile/JarvisFloatingLiveService.kt",
         "android_companion/app/src/main/java/com/jarvis/mobile/JarvisLocalEngine.kt",
         "android_companion/app/src/main/java/com/jarvis/mobile/JarvisWakeService.kt",
         "android_companion/app/src/main/java/com/jarvis/mobile/MainActivity.kt",
@@ -427,5 +428,97 @@ def test_compiled_android_apk_served_cleanly_over_authenticated_http(tmp_path: P
             assert resp.status == 200
             wav_data = resp.read()
             assert wav_data[:4] == b"RIFF" and len(wav_data) > 4000
+    finally:
+        server.stop()
+
+
+def test_capcut_routing_and_video_studio_end_to_end(tmp_path: Path):
+    import av
+    import cv2
+    import numpy as np
+
+    r_open = parse_mobile_command("CapCut kholo")
+    assert r_open.handled and r_open.plan is not None and r_open.plan.package_name == "com.lemon.lvoverseas"
+    r_split = parse_mobile_command("CapCut split")
+    assert r_split.handled and r_split.plan is not None and r_split.plan.steps[0].params["queries"] == ["Split"]
+    r_cap = parse_mobile_command("CapCut auto captions")
+    assert r_cap.handled and r_cap.plan is not None and r_cap.plan.steps[0].params["queries"] == ["Auto captions"]
+
+    def _make_mp4(path: Path, width: int, height: int, frames: int, swap_at: int | None = None) -> None:
+        with av.open(str(path), mode="w") as container:
+            stream = container.add_stream("mpeg4", rate=24)
+            stream.width = width
+            stream.height = height
+            stream.pix_fmt = "yuv420p"
+            for idx in range(frames):
+                img = np.zeros((height, width, 3), dtype=np.uint8)
+                if swap_at is not None and idx >= swap_at:
+                    img[:, :] = (30, 140, 235)
+                    cv2.circle(img, (width // 2, height // 2), 60, (255, 255, 255), -1)
+                else:
+                    img[:, :] = (190, 60, 25)
+                    cv2.rectangle(img, (20, 20), (width - 20, height - 20), (40, 220, 180), 4)
+                vf = av.VideoFrame.from_ndarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB), format="rgb24")
+                for pkt in stream.encode(vf):
+                    container.mux(pkt)
+            for pkt in stream.encode():
+                container.mux(pkt)
+
+    ref_clip = tmp_path / "ref_portrait.mp4"
+    tgt_clip = tmp_path / "raw_landscape.mp4"
+    _make_mp4(ref_clip, 360, 640, frames=36, swap_at=18)
+    _make_mp4(tgt_clip, 640, 360, frames=36, swap_at=None)
+
+    settings = JarvisSettings(ai_provider="ollama", mobile_bridge_enabled=True)
+    coordinator = PhoneAgentCoordinator(assistant=None, settings=settings)
+    server = JarvisMobileServer(
+        coordinator=coordinator,
+        host="127.0.0.1",
+        http_port=0,
+        ws_port=0,
+        pairing_path=tmp_path / "pair_studio.json",
+    )
+    http_port, _ = server.start()
+    try:
+        base_url = f"http://127.0.0.1:{http_port}"
+        tok = server.credentials.token
+
+        # Unauthorized video upload blocked
+        unauth_req = urllib.request.Request(
+            f"{base_url}/api/video/upload?role=ref&filename=ref.mp4",
+            data=ref_clip.read_bytes(),
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(unauth_req, timeout=5.0)
+        assert exc_info.value.code == 401
+
+        # Upload Reference + Target
+        for role, p in (("ref", ref_clip), ("target", tgt_clip)):
+            req = urllib.request.Request(
+                f"{base_url}/api/video/upload?role={role}&filename={p.name}",
+                data=p.read_bytes(),
+                headers={"Authorization": f"Bearer {tok}", "Content-Type": "video/mp4"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
+                up = json.loads(resp.read().decode("utf-8"))
+                assert up["ok"] is True
+                if role == "ref":
+                    assert len(up["blueprint"]["segment_durations_s"]) >= 2
+
+        code, rendered = _http_json(
+            f"{base_url}/api/video/match_edit",
+            method="POST",
+            body={"use_reference_audio": False},
+            token=tok,
+        )
+        assert code == 200 and rendered["ok"] is True
+        assert rendered["render"]["width"] == 720 and rendered["render"]["height"] == 1280
+        dl_url = f"{base_url}{rendered['download_url']}&token={tok}"
+        with urllib.request.urlopen(dl_url, timeout=15.0) as resp:
+            assert resp.status == 200
+            mp4_bytes = resp.read()
+            assert b"ftyp" in mp4_bytes[:32]
     finally:
         server.stop()

@@ -1,274 +1,317 @@
-/* J.A.R.V.I.S Mobile Obsidian Aurora Glass HUD Controller */
 (() => {
-  const qs = (sel) => document.querySelector(sel);
-  const qsa = (sel) => Array.from(document.querySelectorAll(sel));
+  'use strict';
 
-  const STORAGE_TOKEN = 'jarvis_mobile_token';
+  const qs = (sel, el = document) => el.querySelector(sel);
+  const qsa = (sel, el = document) => Array.from(el.querySelectorAll(sel));
+
+  const urlParams = new URLSearchParams(window.location.search);
+  const queryToken = (urlParams.get('token') || '').trim();
+  if (queryToken) {
+    localStorage.setItem('jarvis_mobile_token', queryToken);
+  }
+
   const state = {
-    token: new URLSearchParams(location.search).get('token') || localStorage.getItem(STORAGE_TOKEN) || '',
-    wsPort: null,
+    token: queryToken || localStorage.getItem('jarvis_mobile_token') || '',
+    wsPort: 0,
     ws: null,
     coreState: 'IDLE',
     combatCore: false,
-    speakEnabled: true,
-    handsFree: true,
-    phase: 0,
-    pulse: 0,
-    waveEnergy: 0.18,
+    voiceEnabled: localStorage.getItem('jarvis_voice_on') !== '0',
+    voiceLang: localStorage.getItem('jarvis_voice_lang') || 'en-IN',
+    handsFree: localStorage.getItem('jarvis_hands_free') !== '0',
+    pendingActions: [],
     recognizing: false,
     autoFollowUpArmed: false,
-    bridge: null,
-    apps: [],
-    pendingActions: [],
+    nativeStatus: {
+      is_native: false,
+      accessibility: false,
+      overlay: false,
+      wake_enabled: false,
+      wake_running: false,
+      bubble_running: false,
+      standalone: false,
+      server_host: '',
+      http_port: 8765,
+      has_token: false,
+    },
+    studio: {
+      refFileObj: null,
+      targetFileObj: null,
+      refUploadedName: '',
+      targetUploadedName: '',
+      blueprint: null,
+    },
   };
 
-  if (new URLSearchParams(location.search).get('token')) {
-    localStorage.setItem(STORAGE_TOKEN, state.token);
-  }
-
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
-  }
-
-  const isStandaloneApk = () =>
-    Boolean(
-      window.JarvisAndroid &&
-      typeof window.JarvisAndroid.isStandaloneMode === 'function' &&
-      window.JarvisAndroid.isStandaloneMode()
-    ) || location.protocol === 'file:';
-
-  const localPendingCalls = new Map();
-  let localCallSeq = 0;
-
-  window.__jarvisLocalApiResult = (reqId, jsonStr) => {
-    const resolver = localPendingCalls.get(reqId);
-    if (!resolver) return;
-    localPendingCalls.delete(reqId);
-    try {
-      resolver.resolve(JSON.parse(jsonStr));
-    } catch (err) {
-      resolver.reject(err);
-    }
-  };
-
-  /* ---------------- Liquid Plasma Iris Canvas Core ---------------- */
+  /* ---------------- 1. Animated Core & Voice Waveform ---------------- */
   const coreCanvas = qs('#core-canvas');
   const coreCtx = coreCanvas.getContext('2d');
   const waveCanvas = qs('#wave-canvas');
   const waveCtx = waveCanvas.getContext('2d');
 
-  function corePalette() {
-    if (state.combatCore) {
-      return { primary: '#FF2A4D', secondary: '#FF6B00', glow: 'rgba(255,42,77,0.34)' };
-    }
-    if (state.coreState === 'LISTENING') {
-      return { primary: '#38F8D4', secondary: '#22E6FF', glow: 'rgba(56,248,212,0.28)' };
-    }
-    if (state.coreState === 'THINKING') {
-      return { primary: '#A855F7', secondary: '#38BDF8', glow: 'rgba(168,85,247,0.28)' };
-    }
-    if (state.coreState === 'SPEAKING') {
-      return { primary: '#22E6FF', secondary: '#60A5FA', glow: 'rgba(34,230,255,0.32)' };
-    }
-    return { primary: '#22E6FF', secondary: '#3B82F6', glow: 'rgba(34,230,255,0.24)' };
-  }
-
-  function drawArcComet(ctx, cx, cy, r, startRad, spanRad, width, colorA, colorB) {
-    ctx.save();
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, startRad, startRad + spanRad, spanRad < 0);
-    ctx.strokeStyle = colorB;
-    ctx.globalAlpha = 0.25;
-    ctx.lineWidth = width + 5;
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, startRad, startRad + spanRad, spanRad < 0);
-    ctx.strokeStyle = colorA;
-    ctx.globalAlpha = 0.92;
-    ctx.lineWidth = width;
-    ctx.stroke();
-
-    const tipX = cx + Math.cos(startRad) * r;
-    const tipY = cy + Math.sin(startRad) * r;
-    const dot = ctx.createRadialGradient(tipX, tipY, 0, tipX, tipY, width * 2.2);
-    dot.addColorAt?.(0, '#FFFFFF');
-    dot.addColorStop(0, '#F5FBFF');
-    dot.addColorStop(0.45, colorA);
-    dot.addColorStop(1, 'transparent');
-    ctx.fillStyle = dot;
-    ctx.globalAlpha = 1;
-    ctx.beginPath();
-    ctx.arc(tipX, tipY, width * 2.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  function renderFrame() {
-    const speed = state.coreState === 'THINKING' ? 0.055 : state.coreState === 'LISTENING' || state.coreState === 'SPEAKING' ? 0.036 : 0.018;
-    state.phase += speed;
-    state.pulse += 0.04;
-
+  let t = 0;
+  function renderLoops() {
+    t += 0.032;
+    const cs = getComputedStyle(document.body);
+    const primary = cs.getPropertyValue('--core-primary').trim() || '#22d3ee';
+    const secondary = cs.getPropertyValue('--core-secondary').trim() || '#3b82f6';
     const w = coreCanvas.width;
     const h = coreCanvas.height;
     const cx = w / 2;
     const cy = h / 2;
-    const outerR = Math.min(w, h) * 0.44;
-    const pal = corePalette();
 
     coreCtx.clearRect(0, 0, w, h);
 
-    // Ambient plasma glow strictly around center orb
-    const halo = coreCtx.createRadialGradient(cx, cy, 4, cx, cy, outerR * 1.15);
-    halo.addColorStop(0, pal.glow);
-    halo.addColorStop(1, 'transparent');
-    coreCtx.fillStyle = halo;
+    const isBusy = state.coreState === 'LISTENING' || state.coreState === 'THINKING' || state.coreState === 'SPEAKING';
+    const speedMult = state.coreState === 'THINKING' ? 2.4 : isBusy ? 1.55 : 0.75;
+    const pulse = Math.sin(t * 2.2) * (isBusy ? 5.5 : 2.5);
+
+    const grad = coreCtx.createRadialGradient(cx, cy, 8, cx, cy, 108);
+    grad.addColorStop(0, state.combatCore ? 'rgba(251,113,133,0.40)' : 'rgba(34,211,238,0.34)');
+    grad.addColorStop(0.6, state.combatCore ? 'rgba(239,68,68,0.10)' : 'rgba(59,130,246,0.10)');
+    grad.addColorStop(1, 'transparent');
+    coreCtx.fillStyle = grad;
     coreCtx.beginPath();
-    coreCtx.arc(cx, cy, outerR * 1.15, 0, Math.PI * 2);
+    coreCtx.arc(cx, cy, 108, 0, Math.PI * 2);
     coreCtx.fill();
 
-    // Precision bezel ring
-    coreCtx.strokeStyle = 'rgba(130, 210, 255, 0.16)';
-    coreCtx.lineWidth = 1;
+    coreCtx.strokeStyle = primary;
+    coreCtx.lineWidth = 3;
     coreCtx.beginPath();
-    coreCtx.arc(cx, cy, outerR * 0.94, 0, Math.PI * 2);
+    coreCtx.arc(cx, cy, 80 + pulse, t * speedMult, t * speedMult + Math.PI * 1.35);
     coreCtx.stroke();
 
-    // Outward sonar ripple when active
-    if (state.coreState !== 'IDLE') {
-      const prog = (state.phase * 0.25) % 1;
-      coreCtx.save();
-      coreCtx.strokeStyle = pal.primary;
-      coreCtx.globalAlpha = Math.max(0, 0.45 * (1 - prog));
-      coreCtx.lineWidth = 1.4;
-      coreCtx.beginPath();
-      coreCtx.arc(cx, cy, outerR * (0.58 + prog * 0.44), 0, Math.PI * 2);
-      coreCtx.stroke();
-      coreCtx.restore();
-    }
+    coreCtx.strokeStyle = secondary;
+    coreCtx.lineWidth = 2;
+    coreCtx.beginPath();
+    coreCtx.arc(cx, cy, 62 - pulse * 0.6, -t * 1.2 * speedMult, -t * 1.2 * speedMult + Math.PI * 1.55);
+    coreCtx.stroke();
 
-    // 3 orbiting plasma comet arcs
-    drawArcComet(coreCtx, cx, cy, outerR * 0.83, state.phase, 2.1, 3.2, pal.primary, pal.secondary);
-    drawArcComet(coreCtx, cx, cy, outerR * 0.72, -state.phase * 1.3 + 2.2, -2.3, 2.6, pal.secondary, pal.primary);
-    drawArcComet(coreCtx, cx, cy, outerR * 0.61, state.phase * 1.8 + 4.1, 1.7, 2.1, pal.primary, pal.secondary);
-
-    // 3D Fresnel glass core
-    const lensR = outerR * (0.48 + 0.014 * Math.sin(state.pulse));
-    const lens = coreCtx.createRadialGradient(cx - lensR * 0.25, cy - lensR * 0.28, 2, cx, cy, lensR * 1.1);
-    lens.addColorStop(0, pal.glow);
-    lens.addColorStop(0.55, 'rgba(8, 15, 30, 0.92)');
-    lens.addColorStop(1, 'rgba(5, 9, 18, 0.96)');
-    coreCtx.fillStyle = lens;
-    coreCtx.strokeStyle = pal.primary;
+    coreCtx.strokeStyle = 'rgba(226, 242, 255, 0.36)';
     coreCtx.lineWidth = 1.4;
+    coreCtx.setLineDash([4, 6]);
     coreCtx.beginPath();
-    coreCtx.arc(cx, cy, lensR, 0, Math.PI * 2);
-    coreCtx.fill();
+    coreCtx.arc(cx, cy, 46, t * 0.6, t * 0.6 + Math.PI * 2);
     coreCtx.stroke();
+    coreCtx.setLineDash([]);
 
-    // Wordmark & State Capsule
-    coreCtx.fillStyle = '#F4FAFF';
-    coreCtx.font = '700 15px Inter, system-ui, sans-serif';
-    coreCtx.textAlign = 'center';
-    coreCtx.textBaseline = 'middle';
-    coreCtx.fillText('J A R V I S', cx, cy - 8);
+    coreCtx.fillStyle = state.combatCore ? 'rgba(251,113,133,0.22)' : 'rgba(34,211,238,0.18)';
+    coreCtx.beginPath();
+    coreCtx.arc(cx, cy, 31 + pulse * 0.4, 0, Math.PI * 2);
+    coreCtx.fill();
 
-    const pillTxt = state.combatCore && state.coreState === 'IDLE' ? 'COMBAT ACTIVE' : state.coreState;
-    coreCtx.fillStyle = pal.primary;
-    coreCtx.font = '700 9px monospace';
-    coreCtx.fillText(pillTxt, cx, cy + 13);
+    qs('#core-state-lbl').textContent = state.coreState;
 
-    // Waveform (keeps cyan workspace hue unless listening/thinking)
+    // Waveform
     const ww = waveCanvas.width;
     const wh = waveCanvas.height;
-    const wcy = wh / 2;
-    const targetE = state.coreState === 'SPEAKING' ? 0.85 : state.coreState === 'LISTENING' ? 0.68 : state.coreState === 'THINKING' ? 0.45 : 0.16;
-    state.waveEnergy += (targetE - state.waveEnergy) * 0.14;
     waveCtx.clearRect(0, 0, ww, wh);
-    const margin = ww * 0.08;
-    const span = ww - margin * 2;
-
-    waveCtx.beginPath();
-    for (let i = 0; i <= 72; i++) {
-      const t = i / 72;
-      const x = margin + t * span;
-      const env = Math.pow(Math.sin(t * Math.PI), 1.3);
-      const y = wcy - Math.abs(Math.sin(t * 14 + state.phase * 3.5) * (wh * 0.36) * state.waveEnergy * env);
-      if (i === 0) waveCtx.moveTo(x, y);
-      else waveCtx.lineTo(x, y);
+    const bars = 30;
+    const barW = ww / bars;
+    const amp = isBusy ? 0.85 : 0.20;
+    for (let i = 0; i < bars; i++) {
+      const n = (Math.sin(t * 3.8 + i * 0.55) + 1) * 0.5;
+      const barH = Math.max(3, (n * wh * 0.78) * amp + 3);
+      const x = i * barW + barW * 0.25;
+      const y = (wh - barH) / 2;
+      waveCtx.fillStyle = primary;
+      waveCtx.fillRect(x, y, Math.max(2.5, barW * 0.45), barH);
     }
-    for (let i = 72; i >= 0; i--) {
-      const t = i / 72;
-      const x = margin + t * span;
-      const env = Math.pow(Math.sin(t * Math.PI), 1.3);
-      const y = wcy + Math.abs(Math.sin(t * 14 + state.phase * 3.5) * (wh * 0.36) * state.waveEnergy * env);
-      waveCtx.lineTo(x, y);
-    }
-    waveCtx.closePath();
-    waveCtx.fillStyle = 'rgba(34, 230, 255, 0.22)';
-    waveCtx.fill();
-    waveCtx.strokeStyle = '#22E6FF';
-    waveCtx.lineWidth = 1.2;
-    waveCtx.stroke();
 
-    requestAnimationFrame(renderFrame);
+    requestAnimationFrame(renderLoops);
   }
-  requestAnimationFrame(renderFrame);
+  requestAnimationFrame(renderLoops);
 
-  /* ---------------- API Helpers (Standalone Native APK OR Remote HTTP Bridge) ---------------- */
+  /* ---------------- 2. API + Standalone Kotlin Bridge ---------------- */
+  function isNativeApk() {
+    return Boolean(window.JarvisAndroid && typeof window.JarvisAndroid.isNativeApp === 'function');
+  }
+
+  function isStandaloneApk() {
+    return Boolean(
+      isNativeApk() &&
+      typeof window.JarvisAndroid.isStandaloneMode === 'function' &&
+      window.JarvisAndroid.isStandaloneMode()
+    );
+  }
+
+  const localPendingCalls = new Map();
+  let localCallSeq = 0;
+
+  window.__jarvisLocalApiResult = (reqId, jsonStr) => {
+    const entry = localPendingCalls.get(reqId);
+    if (!entry) return;
+    localPendingCalls.delete(reqId);
+    try {
+      entry.resolve(JSON.parse(jsonStr));
+    } catch (e) {
+      entry.reject(e);
+    }
+  };
+
   async function api(path, method = 'GET', body = null) {
-    if (isStandaloneApk() && window.JarvisAndroid && typeof window.JarvisAndroid.callLocalApiAsync === 'function') {
-      const reqId = `loc_${++localCallSeq}`;
+    if (isStandaloneApk()) {
       return new Promise((resolve, reject) => {
+        const reqId = `loc_${++localCallSeq}`;
         localPendingCalls.set(reqId, { resolve, reject });
-        window.JarvisAndroid.callLocalApiAsync(reqId, path, body ? JSON.stringify(body) : '{}');
-        setTimeout(() => {
-          if (localPendingCalls.has(reqId)) {
-            localPendingCalls.delete(reqId);
-            reject(new Error('Local Android API timeout'));
-          }
-        }, 30000);
+        window.JarvisAndroid.callLocalApiAsync(reqId, path, JSON.stringify(body || {}));
       });
     }
 
-    const opts = {
+    const headers = { 'Content-Type': 'application/json' };
+    if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    const res = await fetch(path, {
       method,
-      headers: { Authorization: `Bearer ${state.token}` },
-    };
-    if (body !== null) {
-      opts.headers['Content-Type'] = 'application/json';
-      opts.body = JSON.stringify(body);
-    }
-    const resp = await fetch(path, opts);
-    if (resp.status === 401) {
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (res.status === 401) {
       qs('#pair-overlay').classList.remove('hidden');
       throw new Error('Unauthorized');
     }
-    return resp.json();
+    return res.json();
   }
 
   function addChatMessage(role, text, meta = '') {
-    const box = qs('#chat-stream');
-    const card = document.createElement('div');
-    card.className = `msg-card ${role}`;
-    const metaEl = document.createElement('div');
-    metaEl.className = 'msg-meta';
-    metaEl.textContent = `${role.toUpperCase()}${meta ? ` • ${meta}` : ''}`;
-    const bodyEl = document.createElement('div');
-    bodyEl.textContent = text;
-    card.appendChild(metaEl);
-    card.appendChild(bodyEl);
-    box.appendChild(card);
-    box.scrollTop = box.scrollHeight;
+    const feed = qs('#chat-feed');
+    const div = document.createElement('div');
+    div.className = `msg ${role}`;
+    if (meta) {
+      const m = document.createElement('div');
+      m.className = 'msg-meta';
+      m.textContent = meta;
+      div.appendChild(m);
+    }
+    const txt = document.createElement('div');
+    txt.textContent = text;
+    div.appendChild(txt);
+    feed.appendChild(div);
+    feed.scrollTop = feed.scrollHeight;
   }
 
+  /* ---------------- 3. Navigation & Header Actions ---------------- */
+  function switchTab(tabName) {
+    qsa('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
+    qsa('.tab-view').forEach((v) => v.classList.toggle('active', v.id === `tab-${tabName}`));
+    if (tabName === 'settings') refreshNativeStatus();
+  }
+
+  qsa('.nav-tab').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+
+  qs('#hdr-settings-btn').addEventListener('click', () => switchTab('settings'));
+
+  /* ---------------- 4. Native Android Status & Bubble ---------------- */
+  function applyNativeStatus(rawObj) {
+    state.nativeStatus = { ...state.nativeStatus, ...rawObj };
+    const ns = state.nativeStatus;
+
+    const bubbleBtn = qs('#bubble-btn');
+    bubbleBtn.classList.toggle('active', Boolean(ns.bubble_running));
+    qs('.chip-lbl', bubbleBtn).textContent = ns.bubble_running ? 'LIVE ON' : 'LIVE';
+
+    const nativeCard = qs('#android-native-card');
+    const srvFields = qs('#native-server-fields');
+    if (nativeCard) {
+      nativeCard.classList.toggle('hidden', !ns.is_native);
+    }
+    if (srvFields) {
+      srvFields.classList.toggle('hidden', !ns.is_native);
+    }
+
+    if (ns.is_native) {
+      const bBtn = qs('#set-bubble-btn');
+      bBtn.textContent = ns.bubble_running ? 'ON' : 'OFF';
+      bBtn.classList.toggle('on', Boolean(ns.bubble_running));
+
+      const wBtn = qs('#set-wake-btn');
+      wBtn.textContent = ns.wake_enabled ? 'ON' : 'OFF';
+      wBtn.classList.toggle('on', Boolean(ns.wake_enabled));
+
+      const accLbl = qs('#set-acc-status');
+      const accPill = qs('#apps-acc-pill');
+      accLbl.textContent = ns.accessibility
+        ? 'ACTIVE — taps, typing & CapCut automation enabled'
+        : 'OFF — tap Open to enable JARVIS Accessibility';
+      if (accPill) {
+        accPill.textContent = ns.accessibility ? 'ACC ON' : 'ACC OFF';
+        accPill.classList.toggle('ok', Boolean(ns.accessibility));
+      }
+
+      const ovlLbl = qs('#set-ovl-status');
+      ovlLbl.textContent = ns.overlay
+        ? 'GRANTED — Live Bubble & wake-over-apps ready'
+        : 'OFF — tap Grant to allow floating overlay';
+
+      const badge = qs('#native-mode-badge');
+      badge.textContent = ns.standalone ? 'STANDALONE' : 'PC LINKED';
+      badge.classList.toggle('ok', Boolean(ns.accessibility));
+
+      if (ns.server_host && !qs('#srv-host-input').matches(':focus')) {
+        qs('#srv-host-input').value = ns.server_host;
+      }
+      if (ns.http_port && !qs('#srv-port-input').matches(':focus')) {
+        qs('#srv-port-input').value = ns.http_port;
+      }
+    }
+  }
+
+  function refreshNativeStatus() {
+    if (!isNativeApk() || typeof window.JarvisAndroid.getNativeStatusJson !== 'function') {
+      applyNativeStatus({ is_native: false });
+      return;
+    }
+    try {
+      const raw = JSON.parse(window.JarvisAndroid.getNativeStatusJson());
+      applyNativeStatus(raw);
+    } catch (_) {}
+  }
+
+  window.__jarvisNativeStatus = (jsonStr) => {
+    try {
+      applyNativeStatus(JSON.parse(jsonStr));
+    } catch (_) {}
+  };
+
+  function toggleFloatingLiveBubble() {
+    if (!isNativeApk() || typeof window.JarvisAndroid.setFloatingBubbleEnabled !== 'function') {
+      addChatMessage(
+        'assistant',
+        'Floating Gemini-Live Bubble runs inside the JARVIS Android APK. Download it from SETTINGS -> Install JARVIS Android APK.',
+        'APK FEATURE'
+      );
+      return;
+    }
+    refreshNativeStatus();
+    const target = !state.nativeStatus.bubble_running;
+    const ok = window.JarvisAndroid.setFloatingBubbleEnabled(target);
+    if (ok) {
+      applyNativeStatus({ bubble_running: target });
+      if (target) {
+        addChatMessage(
+          'assistant',
+          'JARVIS Live Floating Orb launched! Drag it anywhere & tap to speak commands over CapCut, WhatsApp, or Instagram.',
+          'LIVE BUBBLE'
+        );
+      }
+    }
+  }
+
+  qs('#bubble-btn').addEventListener('click', toggleFloatingLiveBubble);
+  qs('#cc-bubble-btn').addEventListener('click', toggleFloatingLiveBubble);
+
+  /* ---------------- 5. Voice Recognition & Neural Audio ---------------- */
   let ttsDoneCallback = null;
   let activeAudioEl = null;
-  let speechSeqId = 0;
 
-  function stopAudioPlayback() {
-    speechSeqId += 1;
+  function speakText(text, onDone = null) {
+    const clean = (text || '').replace(/\([^)]*\)/g, '').trim();
+    if (!state.voiceEnabled || !clean) {
+      if (typeof onDone === 'function') onDone();
+      return;
+    }
+
     if (activeAudioEl) {
       try {
         activeAudioEl.pause();
@@ -276,129 +319,68 @@
       } catch (_) {}
       activeAudioEl = null;
     }
-    try { window.speechSynthesis?.cancel(); } catch (_) {}
-  }
 
-  function splitSpeechClauses(text) {
-    const clean = String(text || '').replace(/\s+/g, ' ').trim();
-    if (!clean) return [];
-    const parts = clean.split(/(?<=[.!?।])\s+/).filter(Boolean);
-    const merged = [];
-    for (const part of parts) {
-      if (merged.length && merged[merged.length - 1].length < 22) {
-        merged[merged.length - 1] += ' ' + part;
-      } else {
-        merged.push(part);
-      }
-    }
-    return merged.length ? merged : [clean];
-  }
-
-  async function playServerJarvisAudio(text, seqId, done) {
-    const clauses = splitSpeechClauses(text);
-    const makeUrl = (chunk) => `/api/tts?text=${encodeURIComponent(chunk)}&token=${encodeURIComponent(state.token)}`;
-
-    try {
-      let nextBlobPromise = clauses.length ? fetch(makeUrl(clauses[0])).then((r) => (r.ok ? r.blob() : null)) : null;
-      for (let i = 0; i < clauses.length; i++) {
-        if (seqId !== speechSeqId) return;
-        const blob = await nextBlobPromise;
-        if (seqId !== speechSeqId || !blob || !blob.size) {
-          throw new Error('TTS stream failed');
-        }
-        if (i + 1 < clauses.length) {
-          nextBlobPromise = fetch(makeUrl(clauses[i + 1])).then((r) => (r.ok ? r.blob() : null));
-        }
-        const objUrl = URL.createObjectURL(blob);
-        state.coreState = 'SPEAKING';
-        await new Promise((resolve) => {
-          const audio = new Audio(objUrl);
-          activeAudioEl = audio;
-          audio.onended = () => {
-            URL.revokeObjectURL(objUrl);
-            if (activeAudioEl === audio) activeAudioEl = null;
-            resolve();
-          };
-          audio.onerror = () => {
-            URL.revokeObjectURL(objUrl);
-            if (activeAudioEl === audio) activeAudioEl = null;
-            resolve();
-          };
-          audio.play().catch(() => {
-            URL.revokeObjectURL(objUrl);
-            resolve();
-          });
-        });
-      }
-      done();
-    } catch (_) {
-      throw new Error('Server TTS fallback');
-    }
-  }
-
-  function speakText(text, onDone = null) {
-    stopAudioPlayback();
-    const seqId = speechSeqId;
-    let finished = false;
+    state.coreState = 'SPEAKING';
     const done = () => {
-      if (finished || seqId !== speechSeqId) return;
-      finished = true;
+      if (state.coreState === 'SPEAKING') state.coreState = 'IDLE';
       ttsDoneCallback = null;
-      if (!state.recognizing && state.coreState === 'SPEAKING') state.coreState = 'IDLE';
       if (typeof onDone === 'function') onDone();
     };
+    ttsDoneCallback = done;
 
-    if (!state.speakEnabled || !text) {
-      setTimeout(done, 120);
-      return;
-    }
-
-    // Stream neural Kokoro MCU JARVIS audio from server when connected to PC/Bridge
+    // 1. Prefer real JARVIS neural British voice from PC server when paired
     if (!isStandaloneApk() && state.token) {
-      playServerJarvisAudio(text, seqId, done).catch(() => {
-        speakLocalFallback(text, done);
-      });
-      return;
-    }
-
-    speakLocalFallback(text, done);
-  }
-
-  function speakLocalFallback(text, done) {
-    // Use native Android TextToSpeech inside APK WebView for guaranteed hands-free callback
-    if (window.JarvisAndroid && typeof window.JarvisAndroid.speak === 'function') {
-      ttsDoneCallback = done;
-      state.coreState = 'SPEAKING';
       try {
-        window.JarvisAndroid.speak(text, qs('#voice-lang').value || 'en-IN');
-        setTimeout(done, Math.min(11000, Math.max(1500, text.length * 75)));
+        const ttsUrl = `/api/tts?text=${encodeURIComponent(clean.slice(0, 420))}&token=${encodeURIComponent(state.token)}&_ts=${Date.now()}`;
+        const audio = new Audio(ttsUrl);
+        activeAudioEl = audio;
+        let finished = false;
+        const finishOnce = () => {
+          if (finished) return;
+          finished = true;
+          if (activeAudioEl === audio) activeAudioEl = null;
+          done();
+        };
+        audio.onended = finishOnce;
+        audio.onerror = () => {
+          if (finished) return;
+          finished = true;
+          if (activeAudioEl === audio) activeAudioEl = null;
+          fallbackSystemSpeak(clean, done);
+        };
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {
+            if (!finished) {
+              finished = true;
+              fallbackSystemSpeak(clean, done);
+            }
+          });
+        }
         return;
       } catch (_) {}
     }
 
-    if (!('speechSynthesis' in window)) {
-      setTimeout(done, 140);
+    fallbackSystemSpeak(clean, done);
+  }
+
+  function fallbackSystemSpeak(clean, done) {
+    if (isNativeApk()) {
+      window.JarvisAndroid.speak(clean.slice(0, 500), state.voiceLang);
       return;
     }
     try {
       window.speechSynthesis.cancel();
-      const utt = new SpeechSynthesisUtterance(text);
-      const voices = window.speechSynthesis.getVoices?.() || [];
-      const gbMale = voices.find((v) => /en[-_]GB/i.test(v.lang) && /(ryan|george|daniel|thomas|male)/i.test(v.name));
-      if (gbMale) utt.voice = gbMale;
-      utt.lang = gbMale ? gbMale.lang : (qs('#voice-lang').value || 'en-GB');
-      utt.pitch = 0.90;
-      utt.rate = 1.04;
-      const fallbackTimer = setTimeout(done, Math.min(9500, Math.max(1200, text.length * 72)));
-      utt.onstart = () => { state.coreState = 'SPEAKING'; };
-      utt.onend = () => {
-        clearTimeout(fallbackTimer);
-        done();
-      };
-      utt.onerror = () => {
-        clearTimeout(fallbackTimer);
-        done();
-      };
+      const utt = new SpeechSynthesisUtterance(clean);
+      const voices = window.speechSynthesis.getVoices();
+      const ukVoice = voices.find((v) => /en[-_]GB/i.test(v.lang) && /male|george|daniel|ryan|google uk english male/i.test(v.name))
+        || voices.find((v) => /en[-_]GB/i.test(v.lang));
+      if (ukVoice) utt.voice = ukVoice;
+      utt.lang = /[\u0900-\u097F]/.test(clean) ? 'hi-IN' : 'en-GB';
+      utt.rate = 1.01;
+      utt.pitch = 0.96;
+      utt.onend = done;
+      utt.onerror = done;
       window.speechSynthesis.speak(utt);
     } catch (_) {
       setTimeout(done, 140);
@@ -422,9 +404,7 @@
     state.autoFollowUpArmed = false;
     qs('#mic-btn').classList.remove('listening');
     if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
-    qs('#voice-status').textContent = state.handsFree
-      ? 'Hands-free ON • Tap mic & speak English / Hinglish'
-      : 'Tap mic & speak English / Hinglish / Hindi';
+    updateVoiceHint();
     if (spokenText && spokenText.trim()) {
       sendCommand(spokenText.trim(), true);
     }
@@ -437,12 +417,66 @@
     if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
   };
 
+  function startListening(opts = {}) {
+    if (state.recognizing) return;
+    if (isNativeApk()) {
+      state.recognizing = true;
+      state.autoFollowUpArmed = Boolean(opts.autoFollowUp);
+      state.coreState = 'LISTENING';
+      qs('#mic-btn').classList.add('listening');
+      qs('#voice-status').textContent = opts.autoFollowUp
+        ? 'Say "Yes bhejdo" / "Naa" to confirm…'
+        : 'Listening… Speak English, Hinglish or Hindi';
+      window.JarvisAndroid.startVoiceInput(state.voiceLang);
+      return;
+    }
+
+    const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Rec) {
+      addChatMessage('assistant', 'Speech recognition works inside Chrome / Android Companion APK.', 'VOICE');
+      return;
+    }
+    const rec = new Rec();
+    rec.lang = state.voiceLang;
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    state.recognizing = true;
+    state.coreState = 'LISTENING';
+    qs('#mic-btn').classList.add('listening');
+    qs('#voice-status').textContent = opts.autoFollowUp
+      ? 'Say "Yes bhejdo" / "No" to confirm…'
+      : 'Listening… Speak clearly';
+
+    rec.onresult = (ev) => {
+      const spoken = ev.results?.[0]?.[0]?.transcript || '';
+      window.__jarvisVoiceResult(spoken);
+    };
+    rec.onerror = () => window.__jarvisVoiceError();
+    rec.onend = () => {
+      state.recognizing = false;
+      qs('#mic-btn').classList.remove('listening');
+      if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
+      updateVoiceHint();
+    };
+    rec.start();
+  }
+
+  function updateVoiceHint() {
+    qs('#voice-status').textContent = state.handsFree
+      ? 'Hands-free ON • Natural JARVIS RP Voice'
+      : 'Tap mic & speak English / Hinglish / Hindi';
+  }
+
+  /* ---------------- 6. Theme & Confirm Actions ---------------- */
   function applyThemeState(combatCore) {
     state.combatCore = Boolean(combatCore);
     document.body.classList.toggle('combat-core', state.combatCore);
-    const btn = qs('#combat-btn');
-    btn.classList.toggle('active', state.combatCore);
-    btn.textContent = state.combatCore ? '⚡ NORMAL' : '⚡ COMBAT';
+    qs('#combat-btn').classList.toggle('active', state.combatCore);
+    const sBtn = qs('#set-combat-btn');
+    if (sBtn) {
+      sBtn.textContent = state.combatCore ? 'ON' : 'OFF';
+      sBtn.classList.toggle('on', state.combatCore);
+    }
   }
 
   function renderConfirmTray() {
@@ -464,7 +498,7 @@
         <div class="confirm-target">Target: ${act.target || 'Active Screen'}</div>
         <textarea class="confirm-edit" rows="2"></textarea>
         <div class="confirm-btns">
-          <button class="btn-confirm" type="button">✓ CONFIRM & EXECUTE ON PHONE</button>
+          <button class="btn-confirm" type="button">✓ CONFIRM</button>
           <button class="btn-cancel" type="button">✕ CANCEL</button>
         </div>
       `;
@@ -494,65 +528,65 @@
 
   function renderBridge(bridge) {
     if (!bridge) return;
-    state.bridge = bridge;
-    applyThemeState(bridge.combat_core);
-    state.pendingActions = bridge.pending_actions || [];
-    renderConfirmTray();
+    const dot = qs('#hdr-dot');
+    const sub = qs('#bridge-sub');
+    const online = bridge.android_connected || bridge.adb_connected || isNativeApk();
+    dot.classList.toggle('online', Boolean(online));
 
-    qs('#model-badge').textContent = `${(bridge.ai_provider || 'AI').toUpperCase()} • ${bridge.ai_model || 'READY'}`;
-    const pill = qs('#bridge-pill');
-    const linkBadge = qs('#link-mode-badge');
-    if (bridge.mode === 'accessibility_apk') {
-      pill.textContent = '● APK LIVE';
-      pill.className = 'pill pill-ok';
-      linkBadge.textContent = 'APK ACCESSIBILITY LIVE';
-    } else if (bridge.mode === 'adb') {
-      pill.textContent = '● ADB LIVE';
-      pill.className = 'pill pill-ok';
-      linkBadge.textContent = 'ADB BRIDGE LIVE';
+    if (bridge.standalone_mode) {
+      sub.textContent = bridge.accessibility_enabled ? 'STANDALONE • ACC ON' : 'STANDALONE PHONE';
+    } else if (bridge.android_connected) {
+      sub.textContent = `${bridge.android_device || 'PHONE'} • ${bridge.accessibility_enabled ? 'ACC ON' : 'ACC OFF'}`;
+    } else if (bridge.adb_connected) {
+      sub.textContent = `ADB LINKED`;
     } else {
-      pill.textContent = '● STANDBY';
-      pill.className = 'pill pill-warn';
-      linkBadge.textContent = 'STANDBY';
+      sub.textContent = 'PC LINK STANDBY';
     }
 
-    const details = qs('#bridge-details');
-    const apkCount = (bridge.android_devices || []).length;
-    const adbCount = (bridge.adb_devices || []).length;
-    details.innerHTML = `
-      <div>Android Companion APK: <strong>${apkCount ? bridge.android_devices[0].device_name : 'Not Connected'}</strong></div>
-      <div>Accessibility Permission: <strong>${apkCount && bridge.android_devices[0].accessibility_enabled ? 'ENABLED' : 'Needs Enable on Phone'}</strong></div>
-      <div>ADB Devices Online: <strong>${adbCount}</strong> ${bridge.adb_available ? '(adb ready)' : '(adb not installed on PC)'}</div>
-    `;
-
-    renderScreenNodes(bridge.latest_screen_nodes || []);
+    const kv = qs('#bridge-details');
+    if (kv) {
+      if (bridge.standalone_mode) {
+        kv.innerHTML = [
+          `Mode: <b>Standalone Phone APK</b>`,
+          `Accessibility Agent: <b>${bridge.accessibility_enabled ? 'ENABLED' : 'OFF (Open Settings above)'}</b>`,
+          `Device Gemini AI: <b>${bridge.device_gemini_configured ? 'CONFIGURED' : 'LOCAL ACTIONS ONLY'}</b>`,
+        ].join('<br>');
+      } else {
+        kv.innerHTML = [
+          `APK WebSocket: <b>${bridge.android_connected ? bridge.android_device : 'Not Connected'}</b>`,
+          `Accessibility Control: <b>${bridge.accessibility_enabled ? 'ENABLED' : 'OFF'}</b>`,
+          `Wireless ADB: <b>${bridge.adb_connected ? bridge.adb_target : 'Not Connected'}</b>`,
+        ].join('<br>');
+      }
+    }
+    if (Array.isArray(bridge.latest_screen_nodes)) renderScreenNodes(bridge.latest_screen_nodes);
   }
 
   function renderAppsGrid(apps) {
     const grid = qs('#apps-grid');
     grid.innerHTML = '';
-    for (const app of apps.slice(0, 12)) {
+    for (const app of apps) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'app-tile';
-      btn.textContent = app.name;
+      const initial = (app.name || 'A').slice(0, 1).toUpperCase();
+      btn.innerHTML = `
+        <div class="app-badge">${app.name === 'CapCut' ? '✂' : initial}</div>
+        <div class="app-name">${app.name}</div>
+      `;
       btn.addEventListener('click', async () => {
-        const res = await api('/api/app/launch', 'POST', { app: app.package });
-        addChatMessage('assistant', res.message || `Launch ${app.name}`, res.ok ? 'APP LAUNCHED' : 'BRIDGE STANDBY');
+        const res = await api('/api/app/launch', 'POST', { app: app.name });
+        addChatMessage('assistant', res.message || `Opening ${app.name}`, 'APP');
       });
       grid.appendChild(btn);
     }
   }
 
   function renderScreenNodes(nodes) {
-    const box = qs('#screen-nodes-list');
+    const box = qs('#screen-nodes');
     box.innerHTML = '';
-    if (!nodes.length) {
-      box.innerHTML = '<p class="muted-note">Tap SCAN SCREEN when phone is bridged to inspect visible buttons & text fields.</p>';
-      return;
-    }
-    for (const node of nodes.slice(0, 28)) {
-      const label = node.text || node.content_desc || node.resource_id;
+    for (const n of nodes.slice(0, 18)) {
+      const label = (n.label || '').trim();
       if (!label) continue;
       const chip = document.createElement('button');
       chip.type = 'button';
@@ -588,13 +622,150 @@
       } else if (needsConfirmFollowUp && (fromVoice || state.handsFree)) {
         startListening({ autoFollowUp: true });
       }
-    } catch (err) {
-      addChatMessage('assistant', 'Connection check needed — verify pairing token or server status.', 'ERROR');
+    } catch (_) {
+      addChatMessage('assistant', 'Connection check needed — verify server or pairing token in SETTINGS.', 'ERROR');
     } finally {
       if (!state.recognizing && state.coreState === 'THINKING') state.coreState = 'IDLE';
     }
   }
 
+  /* ---------------- 7. Video Studio (Reference Analyze + Auto-Render) ---------------- */
+  function renderBlueprint(bp) {
+    if (!bp) return;
+    state.studio.blueprint = bp;
+    const box = qs('#blueprint-box');
+    const badges = qs('#bp-badges');
+    const list = qs('#bp-recipe');
+    box.classList.remove('hidden');
+
+    badges.innerHTML = '';
+    for (const label of [
+      bp.aspect_label || `${bp.width}x${bp.height}`,
+      `Avg Cut ${bp.avg_cut_duration_s}s`,
+      bp.color_mood || 'Balanced',
+      `${(bp.cut_timestamps_s || []).length} Cuts`,
+    ]) {
+      const sp = document.createElement('span');
+      sp.className = 'pill';
+      sp.textContent = label;
+      badges.appendChild(sp);
+    }
+
+    list.innerHTML = '';
+    for (const line of bp.capcut_recipe || []) {
+      const li = document.createElement('li');
+      li.textContent = line;
+      list.appendChild(li);
+    }
+  }
+
+  async function uploadVideoFile(role, file) {
+    if (!file) return;
+    const labelEl = role === 'ref' ? qs('#ref-file-label') : qs('#target-file-label');
+    const tileEl = labelEl.closest('.drop-tile');
+    labelEl.textContent = `${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB)`;
+    tileEl.classList.add('ready');
+
+    if (isStandaloneApk()) {
+      qs('#studio-status').textContent = 'Standalone mode: link PC Server in SETTINGS to auto-render matched MP4s, or use CapCut + Live Orb below.';
+      return;
+    }
+
+    qs('#studio-engine-pill').textContent = 'UPLOADING…';
+    qs('#studio-status').textContent = `Uploading ${role === 'ref' ? 'reference' : 'target'} video (${file.name})…`;
+    const url = `/api/video/upload?role=${encodeURIComponent(role)}&filename=${encodeURIComponent(file.name)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${state.token}`,
+        'Content-Type': file.type || 'video/mp4',
+      },
+      body: file,
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || `Upload failed (${res.status})`);
+    }
+    if (role === 'ref') {
+      state.studio.refUploadedName = data.file;
+      if (data.blueprint) renderBlueprint(data.blueprint);
+      qs('#studio-status').textContent = `Reference analyzed (${data.blueprint?.pacing_style || 'Ready'}). Now tap Auto-Edit!`;
+    } else {
+      state.studio.targetUploadedName = data.file;
+      qs('#studio-status').textContent = `Target video uploaded (${data.file}). Ready to edit!`;
+    }
+    qs('#studio-engine-pill').textContent = 'READY';
+  }
+
+  qs('#ref-video-input').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    state.studio.refFileObj = file || null;
+    if (file) {
+      try {
+        await uploadVideoFile('ref', file);
+      } catch (err) {
+        qs('#studio-engine-pill').textContent = 'ERROR';
+        qs('#studio-status').textContent = err.message || 'Reference upload failed';
+      }
+    }
+  });
+
+  qs('#target-video-input').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    state.studio.targetFileObj = file || null;
+    if (file) {
+      try {
+        await uploadVideoFile('target', file);
+      } catch (err) {
+        qs('#studio-engine-pill').textContent = 'ERROR';
+        qs('#studio-status').textContent = err.message || 'Target upload failed';
+      }
+    }
+  });
+
+  qs('#render-match-btn').addEventListener('click', async () => {
+    if (isStandaloneApk()) {
+      qs('#studio-status').textContent = 'Link PC Server in SETTINGS for server-side auto-edit, or tap Start Live Orb + Open CapCut below!';
+      return;
+    }
+    const statusEl = qs('#studio-status');
+    const pill = qs('#studio-engine-pill');
+    const useRefAudio = Boolean(qs('#use-ref-audio-chk').checked);
+    pill.textContent = 'RENDERING…';
+    statusEl.textContent = 'Matching cut rhythm, crop ratio & color grade…';
+    try {
+      const res = await api('/api/video/match_edit', 'POST', {
+        ref_file: state.studio.refUploadedName,
+        target_file: state.studio.targetUploadedName,
+        use_reference_audio: useRefAudio,
+      });
+      if (!res.ok) throw new Error(res.error || 'Render failed');
+      if (res.blueprint) renderBlueprint(res.blueprint);
+      const r = res.render;
+      pill.textContent = 'DONE';
+      statusEl.textContent = `Rendered ${r.output_file} (${r.duration_s}s, ${r.segments_matched} matched cuts in ${r.render_ms}ms).`;
+
+      const fullUrl = `${res.download_url}&token=${encodeURIComponent(state.token)}`;
+      const previewBox = qs('#render-preview-box');
+      const videoEl = qs('#rendered-video-player');
+      const dlEl = qs('#download-render-btn');
+      videoEl.src = fullUrl;
+      dlEl.href = fullUrl;
+      dlEl.download = r.output_file;
+      previewBox.classList.remove('hidden');
+      speakText(`Your style-matched edit is ready, Sir. ${r.segments_matched} rhythmic cuts matched in ${r.width} by ${r.height}.`);
+    } catch (err) {
+      pill.textContent = 'READY';
+      statusEl.textContent = err.message || 'Upload both Reference and Target videos first.';
+    }
+  });
+
+  qs('#cc-open-btn').addEventListener('click', async () => {
+    const res = await api('/api/app/launch', 'POST', { app: 'CapCut' });
+    addChatMessage('assistant', res.message || 'Opening CapCut', 'CAPCUT');
+  });
+
+  /* ---------------- 8. WebSocket & Bootstrap ---------------- */
   function connectWebSocket() {
     if (!state.wsPort || !state.token) return;
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -617,6 +788,7 @@
   }
 
   async function bootstrap() {
+    refreshNativeStatus();
     const standalone = isStandaloneApk();
     if (!standalone && !state.token) {
       qs('#pair-overlay').classList.remove('hidden');
@@ -628,9 +800,11 @@
       state.wsPort = data.ws_port;
 
       const keyBox = qs('#device-key-box');
-      if (keyBox) {
-        keyBox.classList.toggle('hidden', !standalone);
-      }
+      if (keyBox) keyBox.classList.toggle('hidden', !standalone);
+
+      const adbWrap = qs('#adb-wrap');
+      if (adbWrap) adbWrap.classList.toggle('hidden', standalone);
+
       const dlBtn = qs('#apk-download-btn');
       if (dlBtn) {
         if (standalone) {
@@ -643,18 +817,18 @@
             : '⬇ APK DOWNLOAD (BUILD REQUIRED)';
         }
       }
+
       const unpairBtn = qs('#unpair-btn');
-      if (unpairBtn && standalone) {
-        unpairBtn.classList.add('hidden');
-      }
+      if (unpairBtn) unpairBtn.classList.toggle('hidden', standalone);
+
       renderBridge(data.bridge);
       renderAppsGrid(data.apps || []);
       if ((data.messages || []).length === 0) {
         addChatMessage(
           'assistant',
           standalone
-            ? 'JARVIS Standalone Phone Agent ready. Enable ACC & OVERLAY permissions at top bar to control all apps & wake on "Hey Jarvis".'
-            : 'JARVIS Mobile Agent online, Sir. WhatsApp, Instagram, LinkedIn ya koi bhi app command karein.',
+            ? 'JARVIS Standalone Phone Agent ready. Tap LIVE above for the draggable overlay orb, or open SETTINGS for Accessibility & wake permissions.'
+            : 'JARVIS Mobile Agent online, Sir. Control apps, auto-edit reference videos in STUDIO, or use the Live Orb.',
           'READY'
         );
       } else {
@@ -664,28 +838,7 @@
     } catch (_) {}
   }
 
-  const saveKeyBtn = qs('#save-device-key-btn');
-  if (saveKeyBtn) {
-    saveKeyBtn.addEventListener('click', async () => {
-      const k = qs('#device-gemini-key').value.trim();
-      const res = await api('/api/device_gemini_key', 'POST', { api_key: k });
-      qs('#device-key-msg').textContent = res.has_key
-        ? 'Gemini key saved privately on this device.'
-        : 'Device Gemini key cleared.';
-      if (res.bridge) renderBridge(res.bridge);
-    });
-  }
-
-  /* ---------------- Event Bindings ---------------- */
-  qsa('.nav-tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      qsa('.nav-tab').forEach((b) => b.classList.remove('active'));
-      qsa('.tab-view').forEach((v) => v.classList.remove('active'));
-      btn.classList.add('active');
-      qs(`#tab-${btn.dataset.tab}`).classList.add('active');
-    });
-  });
-
+  /* ---------------- 9. Bindings (Core, Quick Chips, Settings) ---------------- */
   qs('#cmd-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const inp = qs('#cmd-input');
@@ -694,171 +847,133 @@
     sendCommand(txt);
   });
 
-  qsa('.qchip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      if (chip.dataset.send) sendCommand(chip.dataset.send);
-      else if (chip.dataset.fill) {
-        qs('#cmd-input').value = chip.dataset.fill;
-        qs('#cmd-input').focus();
-      }
-    });
+  qs('#mic-btn').addEventListener('click', () => startListening({ autoFollowUp: false }));
+
+  qsa('.q-chip, [data-cmd]').forEach((btn) => {
+    btn.addEventListener('click', () => sendCommand(btn.dataset.cmd || btn.textContent));
   });
 
-  qs('#handsfree-btn').addEventListener('click', () => {
-    state.handsFree = !state.handsFree;
-    qs('#handsfree-btn').classList.toggle('active', state.handsFree);
-    qs('#handsfree-btn').textContent = state.handsFree ? 'AUTO' : 'MANUAL';
-    qs('#voice-status').textContent = state.handsFree
-      ? 'Hands-free auto-confirm armed (say Yes bhejdo / Naa)'
-      : 'Manual mic mode: tap mic for each command';
-  });
-
-  qs('#combat-btn').addEventListener('click', async () => {
-    const next = !state.combatCore;
-    applyThemeState(next);
-    try { await api('/api/theme', 'POST', { combat_core: next }); } catch (_) {}
-  });
-
-  qs('#speak-toggle-btn').addEventListener('click', () => {
-    state.speakEnabled = !state.speakEnabled;
-    qs('#speak-toggle-btn').textContent = state.speakEnabled ? '🔊' : '🔇';
-    if (!state.speakEnabled) stopAudioPlayback();
-  });
-
-  qs('#composer-stage-btn').addEventListener('click', () => {
-    const kind = qs('#composer-type').value;
-    const tgt = qs('#composer-target').value.trim();
-    const txt = qs('#composer-text').value.trim();
-    if (!txt) return;
-    let prompt = '';
-    if (kind === 'whatsapp') prompt = `${tgt || 'Contact'} ko whatsapp par msg krdo ${txt}`;
-    else if (kind === 'insta_comment') prompt = `instagram reel pe comment kro ${txt}`;
-    else if (kind === 'insta_post') prompt = `instagram pr post krdo ${txt}`;
-    else if (kind === 'linkedin_post') prompt = `linkedin pr post krdo ${txt}`;
-    else prompt = `linkedin profile update krni h ${tgt || 'Headline'} ${txt}`;
-    qs('.nav-tab[data-tab="core"]').click();
-    sendCommand(prompt);
-  });
-
-  qs('#custom-app-btn').addEventListener('click', async () => {
-    const val = qs('#custom-app-input').value.trim();
-    if (!val) return;
-    const res = await api('/api/app/launch', 'POST', { app: val });
-    addChatMessage('assistant', res.message || `Launch ${val}`, res.ok ? 'APP LAUNCHED' : 'BRIDGE STANDBY');
+  qsa('[data-nav]').forEach((btn) => {
+    btn.addEventListener('click', () => sendCommand(btn.dataset.nav));
   });
 
   qs('#refresh-screen-btn').addEventListener('click', async () => {
     const res = await api('/api/screen/refresh', 'POST', {});
-    renderScreenNodes(res.nodes || []);
+    addChatMessage('assistant', res.message || 'Inspecting screen…', 'UI TREE');
+    if (res.nodes) renderScreenNodes(res.nodes);
   });
 
-  qsa('.nav-cmd').forEach((btn) => {
-    btn.addEventListener('click', () => sendCommand(btn.dataset.cmd));
+  async function toggleCombat() {
+    const next = !state.combatCore;
+    applyThemeState(next);
+    try { await api('/api/theme', 'POST', { combat_core: next }); } catch (_) {}
+  }
+  qs('#combat-btn').addEventListener('click', toggleCombat);
+  qs('#set-combat-btn').addEventListener('click', toggleCombat);
+
+  // Settings: Voice / Hands-Free / Language
+  function syncSettingsToggles() {
+    const vBtn = qs('#set-voice-btn');
+    vBtn.textContent = state.voiceEnabled ? 'ON' : 'OFF';
+    vBtn.classList.toggle('on', state.voiceEnabled);
+
+    const hBtn = qs('#set-hf-btn');
+    hBtn.textContent = state.handsFree ? 'AUTO' : 'TAP';
+    hBtn.classList.toggle('on', state.handsFree);
+
+    qs('#lang-select').value = state.voiceLang;
+    updateVoiceHint();
+  }
+  syncSettingsToggles();
+
+  qs('#set-voice-btn').addEventListener('click', () => {
+    state.voiceEnabled = !state.voiceEnabled;
+    localStorage.setItem('jarvis_voice_on', state.voiceEnabled ? '1' : '0');
+    syncSettingsToggles();
   });
 
-  qs('#adb-connect-btn').addEventListener('click', async () => {
-    const endpoint = qs('#adb-endpoint').value.trim();
-    const res = await api('/api/adb/connect', 'POST', { endpoint });
-    qs('#adb-msg').textContent = res.message || '';
+  qs('#set-hf-btn').addEventListener('click', () => {
+    state.handsFree = !state.handsFree;
+    localStorage.setItem('jarvis_hands_free', state.handsFree ? '1' : '0');
+    syncSettingsToggles();
+  });
+
+  qs('#lang-select').addEventListener('change', (e) => {
+    state.voiceLang = e.target.value;
+    localStorage.setItem('jarvis_voice_lang', state.voiceLang);
+  });
+
+  // Settings: Native APK Controls
+  qs('#set-bubble-btn').addEventListener('click', toggleFloatingLiveBubble);
+  qs('#set-wake-btn').addEventListener('click', () => {
+    if (!isNativeApk() || typeof window.JarvisAndroid.setWakeEnabled !== 'function') return;
+    const next = !state.nativeStatus.wake_enabled;
+    window.JarvisAndroid.setWakeEnabled(next);
+    applyNativeStatus({ wake_enabled: next });
+  });
+  qs('#set-acc-btn').addEventListener('click', () => {
+    if (isNativeApk()) window.JarvisAndroid.openAccessibilitySettings();
+  });
+  qs('#set-ovl-btn').addEventListener('click', () => {
+    if (isNativeApk()) window.JarvisAndroid.openOverlaySettings();
+  });
+
+  qs('#save-srv-btn').addEventListener('click', () => {
+    if (!isNativeApk() || typeof window.JarvisAndroid.saveServerConfig !== 'function') return;
+    const h = qs('#srv-host-input').value.trim();
+    const p = parseInt(qs('#srv-port-input').value.trim() || '8765', 10) || 8765;
+    const t = qs('#srv-token-input').value.trim();
+    window.JarvisAndroid.saveServerConfig(h, p, t);
+  });
+  qs('#standalone-srv-btn').addEventListener('click', () => {
+    if (!isNativeApk() || typeof window.JarvisAndroid.saveServerConfig !== 'function') return;
+    window.JarvisAndroid.saveServerConfig('', 8765, '');
+  });
+
+  qs('#save-device-key-btn').addEventListener('click', async () => {
+    const k = qs('#device-gemini-key').value.trim();
+    const res = await api('/api/device_gemini_key', 'POST', { api_key: k });
+    qs('#device-key-msg').textContent = res.has_key
+      ? 'Gemini key saved privately on this device.'
+      : 'Device Gemini key cleared.';
     if (res.bridge) renderBridge(res.bridge);
   });
 
-  qs('#pair-submit-btn').addEventListener('click', async () => {
-    const pin = qs('#pin-input').value.trim();
-    qs('#pair-error').textContent = '';
-    const resp = await fetch('/api/pair', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pin }),
-    });
-    const data = await resp.json();
-    if (resp.ok && data.token) {
-      state.token = data.token;
-      localStorage.setItem(STORAGE_TOKEN, data.token);
-      bootstrap();
-    } else {
-      qs('#pair-error').textContent = data.error || 'Invalid PIN';
-    }
+  qs('#adb-btn').addEventListener('click', async () => {
+    const ep = qs('#adb-input').value.trim();
+    qs('#adb-msg').textContent = 'Connecting ADB…';
+    const res = await api('/api/adb/connect', 'POST', { endpoint: ep });
+    qs('#adb-msg').textContent = res.message || 'Done.';
+    if (res.bridge) renderBridge(res.bridge);
   });
 
   qs('#unpair-btn').addEventListener('click', () => {
-    localStorage.removeItem(STORAGE_TOKEN);
+    localStorage.removeItem('jarvis_mobile_token');
     state.token = '';
-    qs('#pair-overlay').classList.remove('hidden');
+    location.href = '/';
   });
 
-  // Native Android SpeechRecognizer inside APK WebView, with Web Speech API fallback in Chrome
-  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-  let recognizer = null;
-
-  function startListening({ autoFollowUp = false } = {}) {
-    if (state.recognizing) return;
-
-    if (window.JarvisAndroid && typeof window.JarvisAndroid.startVoiceInput === 'function') {
-      state.recognizing = true;
-      state.autoFollowUpArmed = autoFollowUp;
-      state.coreState = 'LISTENING';
-      qs('#mic-btn').classList.add('listening');
-      qs('#voice-status').textContent = autoFollowUp
-        ? "Hands-free listening: say 'Yes bhejdo' or 'Naa cancel'..."
-        : 'Listening... speak your phone command';
-      try {
-        window.JarvisAndroid.startVoiceInput(qs('#voice-lang').value || 'en-IN');
-        return;
-      } catch (_) {
-        state.recognizing = false;
-      }
-    }
-
-    if (!SpeechRec) {
-      if (!autoFollowUp) {
-        qs('#voice-status').textContent = 'Speech API unavailable here; install JARVIS APK or use Chrome';
-      }
-      return;
-    }
+  // Pairing submit
+  qs('#pair-btn').addEventListener('click', async () => {
+    const val = qs('#pin-input').value.trim();
+    qs('#pair-err').textContent = '';
     try {
-      recognizer = new SpeechRec();
-      recognizer.lang = qs('#voice-lang').value || 'en-IN';
-      recognizer.interimResults = false;
-      state.recognizing = true;
-      state.autoFollowUpArmed = autoFollowUp;
-      state.coreState = 'LISTENING';
-      qs('#mic-btn').classList.add('listening');
-      qs('#voice-status').textContent = autoFollowUp
-        ? "Hands-free listening: say 'Yes bhejdo' or 'Naa cancel'..."
-        : 'Listening... speak your phone command';
-      recognizer.onresult = (event) => {
-        const spoken = event.results?.[0]?.[0]?.transcript || '';
-        if (spoken) sendCommand(spoken, true);
-      };
-      recognizer.onend = () => {
-        state.recognizing = false;
-        state.autoFollowUpArmed = false;
-        qs('#mic-btn').classList.remove('listening');
-        if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
-        qs('#voice-status').textContent = state.handsFree
-          ? 'Hands-free ON • Tap mic & speak English / Hinglish'
-          : 'Tap mic & speak English / Hinglish / Hindi';
-      };
-      recognizer.onerror = () => {
-        state.recognizing = false;
-        state.autoFollowUpArmed = false;
-        qs('#mic-btn').classList.remove('listening');
-        if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
-      };
-      recognizer.start();
+      const res = await fetch('/api/pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(val.length <= 8 ? { pin: val } : { token: val }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.token) {
+        qs('#pair-err').textContent = data.error || 'Invalid PIN';
+        return;
+      }
+      state.token = data.token;
+      localStorage.setItem('jarvis_mobile_token', data.token);
+      bootstrap();
     } catch (_) {
-      state.recognizing = false;
-      if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
+      qs('#pair-err').textContent = 'Unable to reach JARVIS server';
     }
-  }
-
-  qs('#mic-btn').addEventListener('click', () => {
-    if (state.recognizing && recognizer) {
-      recognizer.stop();
-      return;
-    }
-    startListening({ autoFollowUp: false });
   });
 
   bootstrap();

@@ -2,12 +2,15 @@ package com.jarvis.mobile
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -16,19 +19,20 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.view.Gravity
 import android.view.ViewGroup
+import android.webkit.DownloadListener
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.TextView
-import androidx.appcompat.app.AlertDialog
+import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -39,8 +43,6 @@ import java.util.concurrent.Executors
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
-    private lateinit var statusTxt: TextView
-    private lateinit var wakeBtn: Button
     private val prefs by lazy { getSharedPreferences("jarvis_companion_prefs", MODE_PRIVATE) }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val apiExecutor = Executors.newCachedThreadPool()
@@ -50,13 +52,36 @@ class MainActivity : AppCompatActivity() {
     private var pageReady: Boolean = false
     private var pendingWakeCommand: String? = null
     private var pendingWakeOnly: Boolean = false
+    private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
+    private lateinit var fileChooserLauncher: ActivityResultLauncher<Intent>
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        // Seamless Obsidian Aurora edge colors matching HUD
+        window.statusBarColor = Color.parseColor("#050811")
+        window.navigationBarColor = Color.parseColor("#060A16")
+
+        fileChooserLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val cb = fileUploadCallback
+            fileUploadCallback = null
+            if (cb == null) return@registerForActivityResult
+            if (result.resultCode == RESULT_OK) {
+                val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+                if (uris != null && uris.isNotEmpty()) {
+                    cb.onReceiveValue(uris)
+                } else if (result.data?.data != null) {
+                    cb.onReceiveValue(arrayOf(result.data!!.data!!))
+                } else {
+                    cb.onReceiveValue(null)
+                }
+            } else {
+                cb.onReceiveValue(null)
+            }
+        }
+
+        val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#050811"))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -64,53 +89,11 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Top native status strip for Accessibility, Overlay ("open on Hey Jarvis"), Wake Service & Server
-        val nativeStrip = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(18, 14, 18, 10)
-            setBackgroundColor(Color.parseColor("#0A1328"))
-        }
-
-        statusTxt = TextView(this).apply {
-            setTextColor(Color.parseColor("#9BB8D3"))
-            textSize = 10.5f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        val accBtn = Button(this).apply {
-            text = "ACC"
-            textSize = 9.5f
-            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-        }
-
-        val overlayBtn = Button(this).apply {
-            text = "OVERLAY"
-            textSize = 9.5f
-            setOnClickListener { openOverlayPermission() }
-        }
-
-        wakeBtn = Button(this).apply {
-            text = "WAKE"
-            textSize = 9.5f
-            setOnClickListener { toggleWakeService() }
-        }
-
-        val serverBtn = Button(this).apply {
-            text = "SERVER"
-            textSize = 9.5f
-            setOnClickListener { promptServerSetup() }
-        }
-
-        nativeStrip.addView(statusTxt)
-        nativeStrip.addView(accBtn)
-        nativeStrip.addView(overlayBtn)
-        nativeStrip.addView(wakeBtn)
-        nativeStrip.addView(serverBtn)
-        root.addView(nativeStrip)
-
         webView = WebView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
             setBackgroundColor(Color.parseColor("#050811"))
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -120,19 +103,64 @@ class MainActivity : AppCompatActivity() {
             settings.mediaPlaybackRequiresUserGesture = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             addJavascriptInterface(JarvisJsBridge(), "JarvisAndroid")
+
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     pageReady = true
                     flushPendingWake()
+                    pushNativeStatusToWeb()
                 }
             }
+
             webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest?) {
                     request?.grant(request.resources)
                 }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    fileUploadCallback?.onReceiveValue(null)
+                    fileUploadCallback = filePathCallback
+                    val intent = runCatching {
+                        fileChooserParams?.createIntent()
+                    }.getOrNull() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "video/*"
+                    }
+                    return try {
+                        fileChooserLauncher.launch(intent)
+                        true
+                    } catch (_: ActivityNotFoundException) {
+                        fileUploadCallback?.onReceiveValue(null)
+                        fileUploadCallback = null
+                        false
+                    }
+                }
             }
+
+            setDownloadListener(DownloadListener { url, _, contentDisposition, mimeType, _ ->
+                runCatching {
+                    val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                    val req = DownloadManager.Request(Uri.parse(url)).apply {
+                        setMimeType(mimeType ?: "application/octet-stream")
+                        setTitle(fileName)
+                        setDescription("Downloading from JARVIS Studio")
+                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                    }
+                    val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+                    dm.enqueue(req)
+                    Toast.makeText(this@MainActivity, "Saving $fileName to Downloads", Toast.LENGTH_SHORT).show()
+                }.onFailure {
+                    Toast.makeText(this@MainActivity, "Open link in Chrome to download.", Toast.LENGTH_SHORT).show()
+                }
+            })
         }
+
         root.addView(webView)
         setContentView(root)
 
@@ -143,7 +171,6 @@ class MainActivity : AppCompatActivity() {
         if (prefs.getBoolean("wake_enabled", true) && hasMicPermission()) {
             JarvisWakeService.start(this)
         }
-        refreshNativeStatusStrip()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -156,7 +183,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         JarvisBridgeClient.notifyStatusChanged(this)
-        refreshNativeStatusStrip()
+        pushNativeStatusToWeb()
     }
 
     override fun onStop() {
@@ -193,18 +220,48 @@ class MainActivity : AppCompatActivity() {
         }, 350L)
     }
 
+    private fun buildNativeStatusJson(): String {
+        val accOn = JarvisAccessibilityService.instance != null
+        val ovlOn = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
+        val wakePref = prefs.getBoolean("wake_enabled", true)
+        val host = prefs.getString("server_host", "") ?: ""
+        val httpPort = prefs.getInt("http_port", 8765)
+        val token = prefs.getString("token", "") ?: ""
+        return JSONObject().apply {
+            put("is_native", true)
+            put("accessibility", accOn)
+            put("overlay", ovlOn)
+            put("wake_enabled", wakePref)
+            put("wake_running", JarvisWakeService.isRunning)
+            put("bubble_running", JarvisFloatingLiveService.isRunning)
+            put("standalone", host.isBlank() || token.isBlank())
+            put("server_host", host)
+            put("http_port", httpPort)
+            put("has_token", token.isNotBlank())
+        }.toString()
+    }
+
+    private fun pushNativeStatusToWeb() {
+        if (!pageReady) return
+        val json = JSONObject.quote(buildNativeStatusJson())
+        mainHandler.post {
+            webView.evaluateJavascript("window.__jarvisNativeStatus && window.__jarvisNativeStatus($json);", null)
+        }
+    }
+
     private fun selectBritishButlerVoice(engine: TextToSpeech) {
         engine.language = Locale.UK
-        engine.setPitch(0.88f)
-        engine.setSpeechRate(1.06f)
+        engine.setPitch(0.96f)
+        engine.setSpeechRate(1.01f)
         val voices = runCatching { engine.voices }.getOrNull() ?: return
-        // Prefer Google UK English male neural/local voice variants (gbd, rjs, gbc, fis)
+        // Prefer Google UK English male neural/local voice variants (gbd, rjs, fis, arthur, george)
         val preferred = voices
             .filter { it.locale?.language == "en" && it.locale?.country == "GB" }
             .sortedByDescending { v ->
                 val n = v.name.lowercase()
                 var score = 0
-                if (n.contains("gbd") || n.contains("rjs") || n.contains("fis") || n.contains("male") || n.contains("ryan") || n.contains("daniel")) score += 50
+                if (n.contains("gbd") || n.contains("rjs") || n.contains("fis") || n.contains("male") || n.contains("ryan") || n.contains("daniel") || n.contains("george") || n.contains("arthur")) score += 50
+                if (n.contains("network") || n.contains("neural") || n.contains("wavenet")) score += 8
                 if (n.contains("gba") || n.contains("gbb") || n.contains("gbc") || n.contains("female")) score -= 25
                 if (!v.isNetworkConnectionRequired) score += 10
                 score
@@ -261,7 +318,7 @@ class MainActivity : AppCompatActivity() {
         if (prefs.getBoolean("wake_enabled", true) && hasMicPermission()) {
             JarvisWakeService.start(this)
         }
-        refreshNativeStatusStrip()
+        pushNativeStatusToWeb()
     }
 
     private fun openOverlayPermission() {
@@ -271,28 +328,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun toggleWakeService() {
-        val next = !JarvisWakeService.isRunning
-        prefs.edit().putBoolean("wake_enabled", next).apply()
-        if (next) {
+    private fun applyWakeEnabled(enable: Boolean) {
+        prefs.edit().putBoolean("wake_enabled", enable).apply()
+        if (enable) {
             if (!hasMicPermission()) {
                 ensureRuntimePermissions()
-                return
+            } else {
+                JarvisWakeService.start(this)
             }
-            JarvisWakeService.start(this)
         } else {
             JarvisWakeService.stop(this)
         }
-        mainHandler.postDelayed({ refreshNativeStatusStrip() }, 250L)
-    }
-
-    private fun refreshNativeStatusStrip() {
-        val accOn = JarvisAccessibilityService.instance != null
-        val ovlOn = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
-        val wakeOn = JarvisWakeService.isRunning
-        statusTxt.text = "ACC:${if (accOn) "ON" else "OFF"} • OVL:${if (ovlOn) "ON" else "OFF"}"
-        statusTxt.setTextColor(Color.parseColor(if (accOn && ovlOn) "#34D399" else "#FBBF24"))
-        wakeBtn.text = if (wakeOn) "WAKE:ON" else "WAKE:OFF"
+        mainHandler.postDelayed({ pushNativeStatusToWeb() }, 250L)
     }
 
     private fun connectAndLoadUrl() {
@@ -303,7 +350,6 @@ class MainActivity : AppCompatActivity() {
 
         pageReady = false
         if (host.isBlank() || token.isBlank()) {
-            // Standalone universal phone mode — works on ANY device without needing a PC
             JarvisBridgeClient.disconnect()
             webView.loadUrl("file:///android_asset/webapp/index.html")
             return
@@ -318,53 +364,6 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl(targetUrl)
     }
 
-    private fun promptServerSetup() {
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(40, 20, 40, 10)
-        }
-        val hostInput = EditText(this).apply {
-            hint = "Optional PC Server IP (leave blank for Standalone Phone Mode)"
-            setText(prefs.getString("server_host", ""))
-        }
-        val portInput = EditText(this).apply {
-            hint = "HTTP Port (default 8765)"
-            setText(prefs.getInt("http_port", 8765).toString())
-        }
-        val tokenInput = EditText(this).apply {
-            hint = "Pairing Token (if linking to PC)"
-            setText(prefs.getString("token", ""))
-        }
-        layout.addView(hostInput)
-        layout.addView(portInput)
-        layout.addView(tokenInput)
-
-        AlertDialog.Builder(this)
-            .setTitle("JARVIS Connection Mode")
-            .setView(layout)
-            .setPositiveButton("Connect PC") { _, _ ->
-                val h = hostInput.text.toString().trim()
-                val p = portInput.text.toString().toIntOrNull() ?: 8765
-                val t = tokenInput.text.toString().trim()
-                prefs.edit()
-                    .putString("server_host", h)
-                    .putInt("http_port", p)
-                    .putInt("ws_port", p + 1)
-                    .putString("token", t)
-                    .apply()
-                connectAndLoadUrl()
-            }
-            .setNeutralButton("Standalone Mode") { _, _ ->
-                prefs.edit()
-                    .putString("server_host", "")
-                    .putString("token", "")
-                    .apply()
-                connectAndLoadUrl()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
     inner class JarvisJsBridge {
         @JavascriptInterface
         fun isNativeApp(): Boolean = true
@@ -375,6 +374,9 @@ class MainActivity : AppCompatActivity() {
             val t = prefs.getString("token", "") ?: ""
             return h.isBlank() || t.isBlank()
         }
+
+        @JavascriptInterface
+        fun getNativeStatusJson(): String = buildNativeStatusJson()
 
         @JavascriptInterface
         fun callLocalApiAsync(requestId: String, path: String, bodyJson: String) {
@@ -397,6 +399,49 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openOverlaySettings() {
             mainHandler.post { openOverlayPermission() }
+        }
+
+        @JavascriptInterface
+        fun setWakeEnabled(enable: Boolean) {
+            mainHandler.post { applyWakeEnabled(enable) }
+        }
+
+        @JavascriptInterface
+        fun setFloatingBubbleEnabled(enable: Boolean): Boolean {
+            val ovlOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this@MainActivity)
+            if (enable && !ovlOk) {
+                mainHandler.post {
+                    Toast.makeText(this@MainActivity, "Enable 'Display over other apps' for Live Bubble", Toast.LENGTH_LONG).show()
+                    openOverlayPermission()
+                }
+                return false
+            }
+            mainHandler.post {
+                if (enable) {
+                    if (!hasMicPermission()) {
+                        ensureRuntimePermissions()
+                    }
+                    JarvisFloatingLiveService.start(this@MainActivity)
+                } else {
+                    JarvisFloatingLiveService.stop(this@MainActivity)
+                }
+                mainHandler.postDelayed({ pushNativeStatusToWeb() }, 250L)
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun saveServerConfig(host: String, httpPort: Int, token: String) {
+            val h = host.trim()
+            val p = if (httpPort > 0) httpPort else 8765
+            val t = token.trim()
+            prefs.edit()
+                .putString("server_host", h)
+                .putInt("http_port", p)
+                .putInt("ws_port", p + 1)
+                .putString("token", t)
+                .apply()
+            mainHandler.post { connectAndLoadUrl() }
         }
 
         @JavascriptInterface
@@ -450,8 +495,8 @@ class MainActivity : AppCompatActivity() {
                 tts?.let { engine ->
                     if (lang.startsWith("hi")) {
                         engine.language = Locale("hi", "IN")
-                        engine.setPitch(0.92f)
-                        engine.setSpeechRate(1.05f)
+                        engine.setPitch(0.95f)
+                        engine.setSpeechRate(1.02f)
                     } else {
                         selectBritishButlerVoice(engine)
                     }

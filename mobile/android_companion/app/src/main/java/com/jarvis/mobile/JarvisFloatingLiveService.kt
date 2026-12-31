@@ -1,0 +1,727 @@
+package com.jarvis.mobile
+
+import android.Manifest
+import android.animation.ValueAnimator
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.min
+
+class JarvisFloatingLiveService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "jarvis_live_bubble_channel"
+        const val NOTIF_ID = 4042
+        const val ACTION_STOP = "com.jarvis.mobile.LIVE_BUBBLE_STOP"
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        fun start(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
+                return false
+            }
+            val intent = Intent(context.applicationContext, JarvisFloatingLiveService::class.java)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.applicationContext.startForegroundService(intent)
+                } else {
+                    context.applicationContext.startService(intent)
+                }
+            }
+            return true
+        }
+
+        fun stop(context: Context) {
+            context.applicationContext.stopService(Intent(context.applicationContext, JarvisFloatingLiveService::class.java))
+        }
+    }
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var orbParams: WindowManager.LayoutParams
+    private lateinit var cardParams: WindowManager.LayoutParams
+
+    private var orbView: LiveOrbView? = null
+    private var cardView: LinearLayout? = null
+    private var stateBadgeTxt: TextView? = null
+    private var transcriptTxt: TextView? = null
+    private var talkBtn: Button? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(14, TimeUnit.SECONDS)
+        .build()
+
+    private var recognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady: Boolean = false
+    private var continuousMode: Boolean = false
+    private var isListening: Boolean = false
+    private var cardVisible: Boolean = false
+    private var orbState: String = "IDLE"
+    private var pulseAnim: ValueAnimator? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Allow 'Display over other apps' for JARVIS Live Bubble.", Toast.LENGTH_LONG).show()
+            stopSelf()
+            return
+        }
+
+        createNotificationChannel()
+        val notif = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+
+        isRunning = true
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        initTextToSpeech()
+        buildFloatingViews()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
+
+    private fun overlayType(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+    }
+
+    private fun buildFloatingViews() {
+        val dm = resources.displayMetrics
+        val orbSize = dp(56)
+
+        orbParams = WindowManager.LayoutParams(
+            orbSize,
+            orbSize,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dm.widthPixels - orbSize - dp(12)
+            y = (dm.heightPixels * 0.42f).toInt()
+        }
+
+        val orb = LiveOrbView(this)
+        orbView = orb
+
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var startX = 0
+        var startY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var moved = false
+
+        orb.setOnTouchListener { _, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = orbParams.x
+                    startY = orbParams.y
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (ev.rawX - downRawX).toInt()
+                    val dy = (ev.rawY - downRawY).toInt()
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                        moved = true
+                    }
+                    if (moved) {
+                        orbParams.x = (startX + dx).coerceIn(dp(4), dm.widthPixels - orbSize - dp(4))
+                        orbParams.y = (startY + dy).coerceIn(dp(24), dm.heightPixels - orbSize - dp(24))
+                        runCatching { windowManager.updateViewLayout(orb, orbParams) }
+                        if (cardVisible) {
+                            positionCardNearOrb()
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        toggleCard()
+                    } else {
+                        // Snap horizontally to nearest screen edge like Gemini Live orb
+                        val mid = (dm.widthPixels - orbSize) / 2
+                        orbParams.x = if (orbParams.x < mid) dp(10) else dm.widthPixels - orbSize - dp(10)
+                        runCatching { windowManager.updateViewLayout(orb, orbParams) }
+                        if (cardVisible) {
+                            positionCardNearOrb()
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        windowManager.addView(orb, orbParams)
+
+        pulseAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1600L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            addUpdateListener { anim ->
+                orb.pulsePhase = anim.animatedValue as Float
+                orb.invalidate()
+            }
+            start()
+        }
+
+        val cardWidth = min(dp(264), dm.widthPixels - dp(24))
+        cardParams = WindowManager.LayoutParams(
+            cardWidth,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(12)
+            y = dp(72)
+        }
+
+        val cardBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#EB070D19"))
+            cornerRadius = dp(16).toFloat()
+            setStroke(dp(1), Color.parseColor("#6622D3EE"))
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            visibility = View.GONE
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val titleTxt = TextView(this).apply {
+            text = "JARVIS LIVE"
+            setTextColor(Color.parseColor("#E2F4FF"))
+            textSize = 11.5f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroupLayoutMatchOrWrap(), 1f)
+        }
+
+        val badge = TextView(this).apply {
+            text = "IDLE"
+            setTextColor(Color.parseColor("#22D3EE"))
+            textSize = 10f
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+        }
+        stateBadgeTxt = badge
+
+        val hudBtn = makePillButton("HUD", "#13233C", "#67E8F9") {
+            val openHud = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(openHud)
+            setCardOpen(false)
+        }
+
+        val minBtn = makePillButton("—", "#13233C", "#9BB8D3") {
+            setCardOpen(false)
+        }
+
+        topRow.addView(titleTxt)
+        topRow.addView(badge)
+        topRow.addView(hudBtn)
+        topRow.addView(minBtn)
+
+        val logTxt = TextView(this).apply {
+            text = "Tap Talk & speak over CapCut, WhatsApp, or any app (e.g. 'Split', 'Auto captions', 'WhatsApp pe Rahul ko Hi bhejo')."
+            setTextColor(Color.parseColor("#C7DCF0"))
+            textSize = 11.5f
+            maxLines = 4
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(7), 0, dp(8))
+        }
+        transcriptTxt = logTxt
+
+        val actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val tBtn = makePillButton("Talk", "#0E7490", "#FFFFFF", weight = 1f) {
+            toggleLiveTalk()
+        }
+        talkBtn = tBtn
+
+        val screenBtn = makePillButton("Screen", "#14223B", "#67E8F9", weight = 0.8f) {
+            inspectScreen()
+        }
+
+        val exitBtn = makePillButton("Hide", "#2A121C", "#FDA4AF", weight = 0.7f) {
+            stopSelf()
+        }
+
+        actionsRow.addView(tBtn)
+        actionsRow.addView(screenBtn)
+        actionsRow.addView(exitBtn)
+
+        card.addView(topRow)
+        card.addView(logTxt)
+        card.addView(actionsRow)
+
+        cardView = card
+        windowManager.addView(card, cardParams)
+    }
+
+    private fun ViewGroupLayoutMatchOrWrap(): Int = LinearLayout.LayoutParams.WRAP_CONTENT
+
+    private fun makePillButton(
+        label: String,
+        bgHex: String,
+        fgHex: String,
+        weight: Float = 0f,
+        onClick: () -> Unit,
+    ): Button {
+        val bg = GradientDrawable().apply {
+            setColor(Color.parseColor(bgHex))
+            cornerRadius = dp(10).toFloat()
+            setStroke(1, Color.parseColor("#3367E8F9"))
+        }
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 11f
+            setTextColor(Color.parseColor(fgHex))
+            background = bg
+            minHeight = 0
+            minimumHeight = dp(32)
+            minWidth = 0
+            minimumWidth = dp(34)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            val lp = if (weight > 0f) {
+                LinearLayout.LayoutParams(0, dp(32), weight).apply { setMargins(dp(3), 0, dp(3), 0) }
+            } else {
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)).apply { setMargins(dp(4), 0, 0, 0) }
+            }
+            layoutParams = lp
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun setCardOpen(open: Boolean) {
+        cardVisible = open
+        cardView?.visibility = if (open) View.VISIBLE else View.GONE
+        if (open) {
+            positionCardNearOrb()
+        }
+    }
+
+    private fun toggleCard() {
+        setCardOpen(!cardVisible)
+    }
+
+    private fun positionCardNearOrb() {
+        val card = cardView ?: return
+        val dm = resources.displayMetrics
+        val cw = cardParams.width
+        val cardH = if (card.height > 0) card.height else dp(148)
+        cardParams.x = (orbParams.x - cw + dp(56)).coerceIn(dp(12), dm.widthPixels - cw - dp(12))
+        val aboveY = orbParams.y - cardH - dp(8)
+        val belowY = orbParams.y + dp(64)
+        cardParams.y = if (aboveY >= dp(28)) aboveY else belowY.coerceAtMost(dm.heightPixels - cardH - dp(16))
+        runCatching { windowManager.updateViewLayout(card, cardParams) }
+    }
+
+    private fun setOrbUiState(state: String, msg: String? = null) {
+        orbState = state
+        mainHandler.post {
+            orbView?.state = state
+            orbView?.invalidate()
+            stateBadgeTxt?.text = state
+            val color = when (state) {
+                "LISTENING" -> "#34D399"
+                "THINKING" -> "#FB7185"
+                "SPEAKING" -> "#FBBF24"
+                else -> "#22D3EE"
+            }
+            stateBadgeTxt?.setTextColor(Color.parseColor(color))
+            if (!msg.isNullOrBlank()) {
+                transcriptTxt?.text = msg
+            }
+            talkBtn?.text = if (continuousMode || isListening) "Stop Mic" else "Talk"
+        }
+    }
+
+    private fun initTextToSpeech() {
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                ttsReady = true
+                tts?.language = Locale.UK
+                tts?.setPitch(0.96f)
+                tts?.setSpeechRate(1.01f)
+                val preferred = runCatching { tts?.voices }.getOrNull()
+                    ?.filter { it.locale?.language == "en" && it.locale?.country == "GB" }
+                    ?.sortedByDescending { v ->
+                        val n = v.name.lowercase()
+                        var score = 0
+                        if (n.contains("gbd") || n.contains("rjs") || n.contains("fis") || n.contains("male") || n.contains("george") || n.contains("arthur")) score += 50
+                        if (!v.isNetworkConnectionRequired) score += 10
+                        score
+                    }?.firstOrNull()
+                if (preferred != null) {
+                    runCatching { tts?.voice = preferred }
+                }
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) {
+                        JarvisWakeService.setUiMicBusy(false)
+                        if (continuousMode && isRunning) {
+                            setOrbUiState("LISTENING")
+                            mainHandler.postDelayed({ startSingleListen() }, 320L)
+                        } else {
+                            setOrbUiState("IDLE")
+                        }
+                    }
+
+                    @Deprecated("Deprecated in API 21")
+                    override fun onError(utteranceId: String?) {
+                        JarvisWakeService.setUiMicBusy(false)
+                        setOrbUiState("IDLE")
+                    }
+                })
+            }
+        }
+    }
+
+    private fun speak(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) {
+            if (continuousMode) startSingleListen() else setOrbUiState("IDLE")
+            return
+        }
+        setOrbUiState("SPEAKING", clean)
+        if (!ttsReady) {
+            if (continuousMode) mainHandler.postDelayed({ startSingleListen() }, 700L) else setOrbUiState("IDLE")
+            return
+        }
+        JarvisWakeService.setUiMicBusy(true)
+        val p = Bundle().apply { putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "jarvis-live-${UUID.randomUUID()}") }
+        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, p, p.getString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID))
+    }
+
+    private fun toggleLiveTalk() {
+        val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!micOk) {
+            setOrbUiState("IDLE", "Grant Microphone permission inside JARVIS app first.")
+            return
+        }
+        if (continuousMode || isListening) {
+            continuousMode = false
+            isListening = false
+            runCatching { recognizer?.cancel() }
+            JarvisWakeService.setUiMicBusy(false)
+            setOrbUiState("IDLE", "Live Mic paused.")
+        } else {
+            continuousMode = true
+            startSingleListen()
+        }
+    }
+
+    private fun startSingleListen() {
+        if (!isRunning || isListening) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            setOrbUiState("IDLE", "Android Speech Recognition service unavailable on this device.")
+            continuousMode = false
+            return
+        }
+        isListening = true
+        JarvisWakeService.setUiMicBusy(true)
+        setOrbUiState("LISTENING", "Listening over active app...")
+
+        mainHandler.post {
+            runCatching {
+                recognizer?.destroy()
+                recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                    setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {}
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+                        override fun onEndOfSpeech() {}
+                        override fun onError(error: Int) {
+                            isListening = false
+                            if (continuousMode && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                                mainHandler.postDelayed({ startSingleListen() }, 350L)
+                            } else {
+                                JarvisWakeService.setUiMicBusy(false)
+                                setOrbUiState("IDLE", "Mic paused (code $error). Tap Talk to resume.")
+                            }
+                        }
+
+                        override fun onResults(results: Bundle?) {
+                            isListening = false
+                            val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                            if (spoken.isEmpty()) {
+                                if (continuousMode) startSingleListen() else setOrbUiState("IDLE")
+                                return
+                            }
+                            if (spoken.lowercase(Locale.ROOT) in listOf("stop listening", "band karo", "bas karo", "sleep jarvis")) {
+                                continuousMode = false
+                                speak("Standing by, Sir.")
+                                return
+                            }
+                            handleVoiceCommand(spoken)
+                        }
+
+                        override fun onPartialResults(partialResults: Bundle?) {
+                            val part = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                            if (!part.isNullOrBlank()) {
+                                mainHandler.post { transcriptTxt?.text = "Hearing: $part" }
+                            }
+                        }
+
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                    })
+                }
+                val ri = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                }
+                recognizer?.startListening(ri)
+            }.onFailure {
+                isListening = false
+                JarvisWakeService.setUiMicBusy(false)
+                setOrbUiState("IDLE", "SpeechRecognizer error: ${it.message}")
+            }
+        }
+    }
+
+    private fun inspectScreen() {
+        val acc = JarvisAccessibilityService.instance
+        if (acc == null) {
+            setOrbUiState("IDLE", "Accessibility OFF — open JARVIS Settings to enable Accessibility.")
+            return
+        }
+        val nodes = acc.dumpInteractiveNodes()
+        val labels = mutableListOf<String>()
+        for (i in 0 until min(nodes.length(), 8)) {
+            val lbl = nodes.optJSONObject(i)?.optString("label", "")?.trim().orEmpty()
+            if (lbl.isNotEmpty()) labels.add(lbl)
+        }
+        val summary = if (labels.isEmpty()) "No clickable labels on screen." else "Screen: ${labels.joinToString(" • ")}"
+        setOrbUiState("IDLE", summary)
+    }
+
+    private fun handleVoiceCommand(spoken: String) {
+        setOrbUiState("THINKING", "You: \"$spoken\"")
+        ioExecutor.execute {
+            val reply = executeCommandAcrossBridgeOrDevice(spoken)
+            mainHandler.post { speak(reply) }
+        }
+    }
+
+    private fun executeCommandAcrossBridgeOrDevice(text: String): String {
+        val prefs = getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+        val host = prefs.getString("server_host", "")?.trim().orEmpty()
+        val port = prefs.getInt("http_port", 8765)
+        val token = prefs.getString("token", "")?.trim().orEmpty()
+
+        // First try ultra-fast on-device Accessibility router for direct app/UI/CapCut actions
+        val localRaw = JarvisLocalEngine.handleLocalApi(
+            this,
+            "/api/chat",
+            JSONObject().put("text", text).toString(),
+        )
+        val localObj = runCatching { JSONObject(localRaw) }.getOrNull()
+        val provider = localObj?.optString("provider", "") ?: ""
+        if (provider in listOf("local-phone", "local-confirm", "local-cancel")) {
+            return localObj?.optString("reply", "Done.") ?: "Done."
+        }
+
+        // Next, if paired PC server is reachable on LAN, forward AI query there
+        if (host.isNotEmpty() && token.isNotEmpty()) {
+            val serverReply = runCatching {
+                val req = Request.Builder()
+                    .url("http://$host:$port/api/chat")
+                    .addHeader("Authorization", "Bearer $token")
+                    .post(JSONObject().put("text", text).toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        JSONObject(resp.body?.string() ?: "{}").optString("reply", "")
+                    } else ""
+                }
+            }.getOrNull().orEmpty()
+            if (serverReply.isNotEmpty()) return serverReply
+        }
+
+        return localObj?.optString("reply", "Processed.") ?: "Processed."
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = getSystemService(NotificationManager::class.java) ?: return
+            val chan = NotificationChannel(
+                CHANNEL_ID,
+                "JARVIS Live Floating Bubble",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            mgr.createNotificationChannel(chan)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val openApp = PendingIntent.getActivity(
+            this,
+            40,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            41,
+            Intent(this, JarvisFloatingLiveService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("JARVIS Live Orb Active")
+            .setContentText("Drag & tap orb over any app to control via voice")
+            .setContentIntent(openApp)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Orb", stopIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    override fun onDestroy() {
+        isRunning = false
+        continuousMode = false
+        isListening = false
+        JarvisWakeService.setUiMicBusy(false)
+        pulseAnim?.cancel()
+        runCatching { recognizer?.destroy() }
+        runCatching { tts?.stop(); tts?.shutdown() }
+        orbView?.let { runCatching { windowManager.removeView(it) } }
+        cardView?.let { runCatching { windowManager.removeView(it) } }
+        ioExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private class LiveOrbView(context: Context) : View(context) {
+        var state: String = "IDLE"
+        var pulsePhase: Float = 0f
+
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#E6F7FF")
+            textAlign = Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = min(cx, cy) - 4f
+
+            val accent = when (state) {
+                "LISTENING" -> Color.parseColor("#34D399")
+                "THINKING" -> Color.parseColor("#FB7185")
+                "SPEAKING" -> Color.parseColor("#FBBF24")
+                else -> Color.parseColor("#22D3EE")
+            }
+
+            bgPaint.color = Color.parseColor("#E8070D19")
+            canvas.drawCircle(cx, cy, r - 3f, bgPaint)
+
+            ringPaint.color = Color.argb((125 + (110 * pulsePhase).toInt()).coerceIn(60, 255), Color.red(accent), Color.green(accent), Color.blue(accent))
+            ringPaint.strokeWidth = 4.2f
+            canvas.drawCircle(cx, cy, r - 3f, ringPaint)
+
+            ringPaint.color = Color.argb(110, 56, 189, 248)
+            ringPaint.strokeWidth = 2f
+            val arcRect = RectF(cx - r * 0.7f, cy - r * 0.7f, cx + r * 0.7f, cy + r * 0.7f)
+            val sweepStart = pulsePhase * 120f
+            canvas.drawArc(arcRect, sweepStart, 210f, false, ringPaint)
+
+            textPaint.textSize = r * 0.62f
+            val fm = textPaint.fontMetrics
+            canvas.drawText("J", cx, cy - (fm.ascent + fm.descent) / 2f, textPaint)
+        }
+    }
+}

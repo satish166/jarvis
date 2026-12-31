@@ -34,6 +34,7 @@ data/conversations/*
 !data/conversations/.gitkeep
 data/models/*
 !data/models/.gitkeep
+data/video_studio/*
 
 # IDE & OS
 .vscode/

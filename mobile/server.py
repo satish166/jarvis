@@ -35,11 +35,18 @@ from mobile.phone_actions import (
     plan_open_app,
     plan_ui_navigation,
 )
+from mobile.video_studio import (
+    MAX_UPLOAD_BYTES,
+    analyze_reference_video,
+    render_matched_edit,
+)
 from voice.text_to_speech import TextToSpeechEngine
 
 logger = logging.getLogger("jarvis.mobile.server")
 
 WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
+VIDEO_STUDIO_DIR = DATA_DIR / "video_studio"
+VIDEO_STUDIO_DIR.mkdir(parents=True, exist_ok=True)
 APK_RELEASE_PATH = Path(__file__).resolve().parent.parent / "releases" / "JarvisPhoneAgent.apk"
 APK_DEBUG_PATH = (
     Path(__file__).resolve().parent
@@ -593,10 +600,90 @@ class JarvisMobileServer:
         self.http_port: int = 0
         self.ws_port: int = 0
         self._running = False
+        self._video_lock = threading.Lock()
+        self._video_state: dict[str, Any] = {
+            "ref_file": "",
+            "ref_path": "",
+            "target_file": "",
+            "target_path": "",
+            "blueprint": None,
+            "last_render": None,
+        }
 
     @property
     def is_running(self) -> bool:
         return self._running
+
+    def video_studio_state(self) -> dict[str, Any]:
+        with self._video_lock:
+            state = {
+                "ref_file": self._video_state.get("ref_file", ""),
+                "target_file": self._video_state.get("target_file", ""),
+                "blueprint": self._video_state.get("blueprint"),
+                "last_render": self._video_state.get("last_render"),
+            }
+        return state
+
+    def register_video_upload(self, role: str, saved_path: Path) -> dict[str, Any]:
+        if role == "ref":
+            bp = analyze_reference_video(saved_path)
+            bp_dict = bp.to_dict()
+            with self._video_lock:
+                self._video_state["ref_file"] = saved_path.name
+                self._video_state["ref_path"] = str(saved_path)
+                self._video_state["blueprint"] = bp_dict
+            return {
+                "ok": True,
+                "role": "ref",
+                "file": saved_path.name,
+                "size_bytes": saved_path.stat().st_size,
+                "blueprint": bp_dict,
+            }
+        with self._video_lock:
+            self._video_state["target_file"] = saved_path.name
+            self._video_state["target_path"] = str(saved_path)
+        return {
+            "ok": True,
+            "role": "target",
+            "file": saved_path.name,
+            "size_bytes": saved_path.stat().st_size,
+        }
+
+    def run_video_match_edit(
+        self,
+        ref_file: str | None = None,
+        target_file: str | None = None,
+        use_reference_audio: bool = False,
+    ) -> dict[str, Any]:
+        with self._video_lock:
+            state = dict(self._video_state)
+        ref_path = VIDEO_STUDIO_DIR / Path(ref_file).name if ref_file else (Path(state["ref_path"]) if state.get("ref_path") else None)
+        tgt_path = VIDEO_STUDIO_DIR / Path(target_file).name if target_file else (Path(state["target_path"]) if state.get("target_path") else None)
+        if ref_path is None or not ref_path.is_file():
+            raise FileNotFoundError("Please upload a Reference Video first.")
+        if tgt_path is None or not tgt_path.is_file():
+            raise FileNotFoundError("Please upload your Target Video first.")
+
+        bp_dict = state.get("blueprint")
+        if not bp_dict or Path(state.get("ref_path", "")).name != ref_path.name:
+            bp = analyze_reference_video(ref_path)
+            bp_dict = bp.to_dict()
+
+        out_name = f"jarvis_edit_{int(time.time())}.mp4"
+        out_path = VIDEO_STUDIO_DIR / out_name
+        render_res = render_matched_edit(
+            tgt_path,
+            bp_dict,
+            out_path,
+            reference_audio_path=ref_path,
+            use_reference_audio=use_reference_audio,
+        )
+        download_url = f"/api/video/download?file={urllib.parse.quote(out_name)}"
+        render_res["download_url"] = download_url
+        with self._video_lock:
+            self._video_state["blueprint"] = bp_dict
+            self._video_state["last_render"] = render_res
+        return {"ok": True, "blueprint": bp_dict, "render": render_res, "download_url": download_url}
 
     def lan_url(self) -> str:
         ip = detect_lan_ip()
@@ -729,6 +816,53 @@ class JarvisMobileServer:
                     self.wfile.write(wav_bytes)
                     return
 
+                if path == "/api/video/state":
+                    self._send_json(HTTPStatus.OK, server_ref.video_studio_state())
+                    return
+
+                if path == "/api/video/download":
+                    req_name = Path((query.get("file") or [""])[0]).name
+                    vid_path = (VIDEO_STUDIO_DIR / req_name).resolve()
+                    if not req_name or vid_path.parent != VIDEO_STUDIO_DIR.resolve() or not vid_path.is_file():
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Rendered video not found"})
+                        return
+                    total_size = vid_path.stat().st_size
+                    range_hdr = (self.headers.get("Range") or "").strip()
+                    start_pos = 0
+                    end_pos = total_size - 1
+                    status_code = HTTPStatus.OK
+                    if range_hdr.startswith("bytes="):
+                        try:
+                            spec = range_hdr.replace("bytes=", "", 1).split(",")[0].strip()
+                            s_part, e_part = spec.split("-", 1)
+                            if s_part:
+                                start_pos = max(0, min(total_size - 1, int(s_part)))
+                            if e_part:
+                                end_pos = max(start_pos, min(total_size - 1, int(e_part)))
+                            status_code = HTTPStatus.PARTIAL_CONTENT
+                        except Exception:
+                            start_pos, end_pos = 0, total_size - 1
+                    chunk_len = max(0, end_pos - start_pos + 1)
+                    self.send_response(status_code)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Disposition", f'inline; filename="{vid_path.name}"')
+                    if status_code == HTTPStatus.PARTIAL_CONTENT:
+                        self.send_header("Content-Range", f"bytes {start_pos}-{end_pos}/{total_size}")
+                    self.send_header("Content-Length", str(chunk_len))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    with vid_path.open("rb") as fh:
+                        fh.seek(start_pos)
+                        remaining = chunk_len
+                        while remaining > 0:
+                            buf = fh.read(min(65536, remaining))
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            remaining -= len(buf)
+                    return
+
                 if path == "/api/bootstrap":
                     self._send_json(
                         HTTPStatus.OK,
@@ -752,6 +886,45 @@ class JarvisMobileServer:
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
                 query = urllib.parse.parse_qs(parsed.query)
+
+                if path == "/api/video/upload":
+                    if not server_ref._is_authorized(self.headers, query):
+                        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                        return
+                    role = (query.get("role") or ["target"])[0].strip().lower()
+                    if role not in ("ref", "target"):
+                        role = "target"
+                    raw_name = (query.get("filename") or ["clip.mp4"])[0]
+                    safe_name = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in Path(raw_name).name).strip("._") or "clip.mp4"
+                    if "." not in safe_name:
+                        safe_name += ".mp4"
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    if length <= 0 or length > MAX_UPLOAD_BYTES:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": f"Upload must be 1 byte to {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."},
+                        )
+                        return
+                    dest = VIDEO_STUDIO_DIR / f"{role}_{int(time.time())}_{safe_name}"
+                    try:
+                        with dest.open("wb") as fh:
+                            rem = length
+                            while rem > 0:
+                                chunk = self.rfile.read(min(131072, rem))
+                                if not chunk:
+                                    break
+                                fh.write(chunk)
+                                rem -= len(chunk)
+                        if dest.stat().st_size <= 0:
+                            dest.unlink(missing_ok=True)
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Empty upload body"})
+                            return
+                        res = server_ref.register_video_upload(role, dest)
+                        self._send_json(HTTPStatus.OK, res)
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                    return
+
                 body = self._read_json_body()
 
                 if path == "/api/pair":
@@ -830,6 +1003,21 @@ class JarvisMobileServer:
                     combat = bool(body.get("combat_core", False))
                     state = server_ref.coordinator.set_combat_core(combat)
                     self._send_json(HTTPStatus.OK, {"ok": True, "combat_core": state})
+                    return
+
+                if path == "/api/video/match_edit":
+                    ref_name = str(body.get("ref_file", "")).strip()
+                    tgt_name = str(body.get("target_file", "")).strip()
+                    use_ref_audio = bool(body.get("use_reference_audio", False))
+                    try:
+                        res = server_ref.run_video_match_edit(
+                            ref_file=ref_name or None,
+                            target_file=tgt_name or None,
+                            use_reference_audio=use_ref_audio,
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint"})

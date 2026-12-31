@@ -22,6 +22,8 @@
         <package android:name="com.android.chrome" />
         <package android:name="com.google.android.gm" />
         <package android:name="org.telegram.messenger" />
+        <package android:name="com.lemon.lvoverseas" />
+        <package android:name="com.lemon.lv" />
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
@@ -73,6 +75,11 @@
 
         <service
             android:name=".JarvisWakeService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+        <service
+            android:name=".JarvisFloatingLiveService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
 

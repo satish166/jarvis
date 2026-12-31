@@ -25,11 +25,11 @@ PIPER_VOICES_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
 KOKORO_RELEASE_BASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
 
 KOKORO_VOICE_STYLES: dict[str, tuple[str, float]] = {
-    # Authentic MCU Paul Bettany JARVIS RP blend: warm authority (bm_george) + crisp diction (bm_daniel)
-    "jarvis-classic": ("blend_george_daniel", 1.07),
-    "kokoro-george": ("bm_george", 1.06),
-    "kokoro-daniel": ("bm_daniel", 1.05),
-    "kokoro-lewis": ("bm_lewis", 1.05),
+    # Natural MCU Paul Bettany JARVIS RP blend: warm baritone authority (bm_george) + human cadence (bm_lewis)
+    "jarvis-classic": ("blend_george_lewis", 1.02),
+    "kokoro-george": ("bm_george", 1.03),
+    "kokoro-daniel": ("bm_daniel", 1.03),
+    "kokoro-lewis": ("bm_lewis", 1.02),
 }
 
 VOICE_CATALOG: dict[str, str] = {
@@ -62,39 +62,33 @@ def clean_text_for_speech(text: str) -> str:
 
 
 def apply_jarvis_console_eq(arr: np.ndarray, sample_rate: int = 24000) -> np.ndarray:
-    """Non-blurry Stark HUD console EQ: warm baritone body, crisp RP diction sheen, tiny 11ms micro-halo."""
+    """Clean studio broadcast EQ: natural baritone warmth and crisp diction with zero metallic comb echo."""
     if arr.size < 64 or sample_rate <= 0:
         return arr
 
     audio = arr.astype(np.float32, copy=False)
     nyq = sample_rate * 0.5
-    hp_norm = min(0.45, 90.0 / nyq)
-    lp_norm = min(0.92, 10500.0 / nyq)
+    hp_norm = min(0.45, 75.0 / nyq)
+    lp_norm = min(0.94, 11500.0 / nyq)
     if hp_norm < lp_norm:
         sos_band = signal.butter(2, [hp_norm, lp_norm], btype="bandpass", output="sos")
         audio = signal.sosfilt(sos_band, audio).astype(np.float32)
 
-    body_lo, body_hi = min(0.40, 120.0 / nyq), min(0.45, 240.0 / nyq)
+    body_lo, body_hi = min(0.40, 110.0 / nyq), min(0.45, 230.0 / nyq)
     if body_lo < body_hi:
         sos_body = signal.butter(1, [body_lo, body_hi], btype="bandpass", output="sos")
-        audio = audio + 0.14 * signal.sosfilt(sos_body, audio).astype(np.float32)
+        audio = audio + 0.10 * signal.sosfilt(sos_body, audio).astype(np.float32)
 
-    air_lo, air_hi = min(0.70, 3200.0 / nyq), min(0.88, 6000.0 / nyq)
+    air_lo, air_hi = min(0.70, 2800.0 / nyq), min(0.88, 5200.0 / nyq)
     if air_lo < air_hi:
         sos_air = signal.butter(1, [air_lo, air_hi], btype="bandpass", output="sos")
-        audio = audio + 0.22 * signal.sosfilt(sos_air, audio).astype(np.float32)
+        audio = audio + 0.12 * signal.sosfilt(sos_air, audio).astype(np.float32)
 
-    d1 = max(1, int(sample_rate * 0.011))
-    halo = np.copy(audio)
-    if audio.size > d1:
-        halo[d1:] += 0.045 * audio[:-d1]
-
-    saturated = np.tanh(halo * 1.08) / np.tanh(1.08)
-    peak = float(np.max(np.abs(saturated)))
+    peak = float(np.max(np.abs(audio)))
     if peak > 1e-4:
-        gain = min(1.6, 0.88 / peak) if peak > 0.08 else 1.0
-        saturated = np.clip(saturated * gain, -0.98, 0.98)
-    return saturated
+        gain = min(1.5, 0.88 / peak) if peak > 0.08 else 1.0
+        audio = np.clip(audio * gain, -0.98, 0.98)
+    return audio.astype(np.float32, copy=False)
 
 
 def apply_jarvis_voice_dsp(pcm_bytes: bytes, sample_rate: int = 22050, semitone_shift: float = -0.9) -> bytes:
@@ -245,7 +239,11 @@ class TextToSpeechEngine:
         if style_key in self._kokoro_styles:
             return self._kokoro_styles[style_key], default_speed
         kokoro = self._get_kokoro()
-        if style_key == "blend_george_daniel":
+        if style_key == "blend_george_lewis":
+            george = kokoro.get_voice_style("bm_george")
+            lewis = kokoro.get_voice_style("bm_lewis")
+            vec = 0.85 * george + 0.15 * lewis
+        elif style_key == "blend_george_daniel":
             george = kokoro.get_voice_style("bm_george")
             daniel = kokoro.get_voice_style("bm_daniel")
             vec = 0.82 * george + 0.18 * daniel

@@ -44,6 +44,8 @@ APP_PACKAGES: dict[str, tuple[str, str]] = {
     "twitter": ("X", "com.twitter.android"),
     "snapchat": ("Snapchat", "com.snapchat.android"),
     "facebook": ("Facebook", "com.facebook.katana"),
+    "capcut": ("CapCut", "com.lemon.lvoverseas"),
+    "capcut editor": ("CapCut", "com.lemon.lvoverseas"),
 }
 
 CONFIRM_REQUIRED_TYPES = frozenset(
@@ -584,6 +586,20 @@ def parse_mobile_command(raw_text: str) -> MobileRouteResult:
     if m_tap:
         target = m_tap.group(1).strip(" '\"")
         return MobileRouteResult(handled=True, reply=f"Tapping '{target}' on phone.", plan=plan_ui_navigation("tap", target), execute_now=True)
+
+    # 7b. Live CapCut editor UI control (for floating Live Bubble while CapCut is open)
+    if any(k in cleaned for k in ("split", "cut clip", "clip split")) and any(k in cleaned for k in ("capcut", "clip", "video", "timeline")):
+        return MobileRouteResult(handled=True, reply="Tapping Split in CapCut.", plan=plan_ui_navigation("tap", "Split"), execute_now=True)
+    if any(k in cleaned for k in ("auto caption", "captions lagao", "subtitle")) and any(k in cleaned for k in ("capcut", "video", "lagao", "add")):
+        return MobileRouteResult(handled=True, reply="Opening Auto Captions in CapCut.", plan=plan_ui_navigation("tap", "Auto captions"), execute_now=True)
+    if any(k in cleaned for k in ("capcut export", "export video", "video export")):
+        return MobileRouteResult(handled=True, reply="Tapping Export in CapCut.", plan=plan_ui_navigation("tap", "Export"), execute_now=True)
+    if any(k in cleaned for k in ("capcut new project", "new project capcut")):
+        return MobileRouteResult(handled=True, reply="Starting New Project in CapCut.", plan=plan_ui_navigation("tap", "New project"), execute_now=True)
+    if any(k in cleaned for k in ("capcut filter", "filter lagao capcut")):
+        return MobileRouteResult(handled=True, reply="Opening Filters in CapCut.", plan=plan_ui_navigation("tap", "Filters"), execute_now=True)
+    if any(k in cleaned for k in ("capcut adjust", "color grade capcut")):
+        return MobileRouteResult(handled=True, reply="Opening Adjust color controls in CapCut.", plan=plan_ui_navigation("tap", "Adjust"), execute_now=True)
 
     # 8. Open app on phone
     m_open = re.match(r"^(?:open|launch|start)\s+(.+)$", cleaned, flags=re.I)

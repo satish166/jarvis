@@ -54,6 +54,8 @@ object JarvisLocalEngine {
         "settings" to Pair("Settings", "com.android.settings"),
         "files" to Pair("Files", "com.google.android.documentsui"),
         "play store" to Pair("Play Store", "com.android.vending"),
+        "capcut" to Pair("CapCut", "com.lemon.lvoverseas"),
+        "capcut editor" to Pair("CapCut", "com.lemon.lvoverseas"),
         "calculator" to Pair("Calculator", "com.google.android.calculator"),
         "clock" to Pair("Clock", "com.google.android.deskclock"),
     )
@@ -351,6 +353,24 @@ object JarvisLocalEngine {
             return JSONObject().apply { put("reply", "Tapping $target."); put("plan", p); put("execute_now", true) }
         }
 
+        // Live CapCut timeline/editor voice commands (great with Floating Live Bubble!)
+        if ((cleaned.contains("split") || cleaned.contains("cut clip")) && (cleaned.contains("capcut") || cleaned.contains("clip") || cleaned.contains("video"))) {
+            val p = makePlan("capcut_split", "CapCut", "com.lemon.lvoverseas", "CapCut Split", "Tap Split in CapCut", "Split", "", false, listOf(step("find_click", mapOf("queries" to listOf("Split"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Tapping Split in CapCut."); put("plan", p); put("execute_now", true) }
+        }
+        if ((cleaned.contains("caption") || cleaned.contains("subtitle")) && (cleaned.contains("capcut") || cleaned.contains("lagao") || cleaned.contains("add"))) {
+            val p = makePlan("capcut_captions", "CapCut", "com.lemon.lvoverseas", "CapCut Captions", "Tap Auto captions in CapCut", "Auto captions", "", false, listOf(step("find_click", mapOf("queries" to listOf("Auto captions", "Captions", "Text"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Opening Auto Captions in CapCut."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("capcut export") || cleaned.contains("export video") || cleaned.contains("video export")) {
+            val p = makePlan("capcut_export", "CapCut", "com.lemon.lvoverseas", "CapCut Export", "Tap Export in CapCut", "Export", "", false, listOf(step("find_click", mapOf("queries" to listOf("Export"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Tapping Export in CapCut."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("capcut new project") || cleaned.contains("new project capcut")) {
+            val p = makePlan("capcut_new_project", "CapCut", "com.lemon.lvoverseas", "CapCut New Project", "Tap New project in CapCut", "New project", "", false, listOf(step("find_click", mapOf("queries" to listOf("New project"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Starting New Project in CapCut."); put("plan", p); put("execute_now", true) }
+        }
+
         val openM = Regex("^(?:open|launch|start)\\s+(.+)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
             ?: Regex("^(.+?)\\s+(?:kholo|khol\\s*do|kholdo|chalao|open\\s*karo|open\\s*krdo)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
         if (openM != null) {
@@ -367,7 +387,7 @@ object JarvisLocalEngine {
         val acc = JarvisAccessibilityService.instance
             ?: return JSONObject().apply {
                 put("ok", false)
-                put("message", "Accessibility permission is OFF. Tap ACC at top bar -> enable JARVIS Phone Agent.")
+                put("message", "Accessibility permission is OFF. Open SETTINGS -> Enable Accessibility for JARVIS.")
             }
         val res = acc.executePlan(plan)
         res.optJSONArray("nodes")?.let { latestNodes = it }
@@ -380,7 +400,7 @@ object JarvisLocalEngine {
         val prefs = context.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
         val key = prefs.getString("device_gemini_key", "")?.trim() ?: ""
         if (key.isEmpty()) {
-            return "Standalone Phone Mode active. Try WhatsApp/Instagram/LinkedIn/App commands directly, or add your own Gemini API key in the LINK tab for full conversational AI."
+            return "Standalone Phone Mode active. Try WhatsApp/Instagram/LinkedIn/App commands directly, or add your own Gemini API key in SETTINGS for full conversational AI."
         }
         val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=$key"
         val sys = "You are J.A.R.V.I.S Phone Agent. Reply calmly, wittily, and concisely in 1-2 sentences like Tony Stark's JARVIS in the same language (English, Hindi, or Hinglish)."
