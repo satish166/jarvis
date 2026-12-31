@@ -268,10 +268,8 @@ class MainActivity : AppCompatActivity() {
             runCatching {
                 val rec = SpeechRecognizer.createSpeechRecognizer(this)
                 bargeInRecognizer = rec
-                val bargeRegex = Regex(
-                    "(?:^|\\b)(suno\\s+jarvis|hey\\s+jarvis|ok\\s+jarvis|jarvis\\s+suno|ruko\\s+jarvis|stop\\s+jarvis|band\\s+karo|bas\\s+karo|ruko|jarvis|stop|chup)(?:\\b|$)(.*)",
-                    RegexOption.IGNORE_CASE,
-                )
+                var cutOffSpeech = false
+                var lastSpoken = ""
                 rec.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {}
                     override fun onBeginningOfSpeech() {}
@@ -279,33 +277,45 @@ class MainActivity : AppCompatActivity() {
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() {}
                     override fun onError(error: Int) {
-                        if (isSpeakingTts && bargeInRecognizer === rec) {
-                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInListener() }, 450L)
-                        }
-                    }
-
-                    private fun checkBargeInList(list: List<String>?): Boolean {
-                        if (!isSpeakingTts || list.isNullOrEmpty()) return false
-                        for (phrase in list) {
-                            val m = bargeRegex.find(phrase.trim()) ?: continue
-                            val trailing = m.groupValues.getOrNull(2)?.trim().orEmpty()
-                            isSpeakingTts = false
-                            runCatching { tts?.stop() }
+                        if (cutOffSpeech && lastSpoken.length >= 2) {
+                            val spoken = lastSpoken
+                            cutOffSpeech = false
                             stopBargeInListener()
-                            webView.evaluateJavascript("window.__jarvisBargeIn(${JSONObject.quote(trailing)});", null)
-                            return true
+                            webView.evaluateJavascript("window.__jarvisBargeIn(${JSONObject.quote(spoken)});", null)
+                            return
                         }
-                        return false
+                        if (isSpeakingTts && bargeInRecognizer === rec) {
+                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInListener() }, 420L)
+                        }
                     }
 
                     override fun onPartialResults(partialResults: Bundle?) {
-                        checkBargeInList(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+                        val part = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                        if (part.length < 2) return
+                        lastSpoken = part
+                        if (!cutOffSpeech && isSpeakingTts) {
+                            // User spoke ANYTHING -> stop JARVIS voice immediately while keeping this recognizer listening for the full sentence!
+                            cutOffSpeech = true
+                            isSpeakingTts = false
+                            runCatching { tts?.stop() }
+                            JarvisWakeService.setUiMicBusy(true)
+                            webView.evaluateJavascript("window.__jarvisVoicePartial(${JSONObject.quote(part)});", null)
+                        }
                     }
 
                     override fun onResults(results: Bundle?) {
-                        val hit = checkBargeInList(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
-                        if (!hit && isSpeakingTts && bargeInRecognizer === rec) {
-                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInListener() }, 250L)
+                        val full = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                        val chosen = full.ifEmpty { lastSpoken }
+                        if (cutOffSpeech || (isSpeakingTts && chosen.length >= 2)) {
+                            cutOffSpeech = false
+                            isSpeakingTts = false
+                            runCatching { tts?.stop() }
+                            stopBargeInListener()
+                            webView.evaluateJavascript("window.__jarvisBargeIn(${JSONObject.quote(chosen)});", null)
+                            return
+                        }
+                        if (isSpeakingTts && bargeInRecognizer === rec) {
+                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInListener() }, 240L)
                         }
                     }
 
@@ -315,7 +325,8 @@ class MainActivity : AppCompatActivity() {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 2)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
                 }
                 rec.startListening(ri)
             }
@@ -572,6 +583,14 @@ class MainActivity : AppCompatActivity() {
             val ovlOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this@MainActivity)
             if (!ovlOk) return false
             mainHandler.post {
+                isSpeakingTts = false
+                stopBargeInListener()
+                runCatching { tts?.stop() }
+                runCatching {
+                    uiRecognizer?.cancel()
+                    uiRecognizer?.destroy()
+                }
+                uiRecognizer = null
                 JarvisFloatingLiveService.start(this@MainActivity, autoListen = true)
                 mainHandler.postDelayed({ pushNativeStatusToWeb() }, 200L)
             }

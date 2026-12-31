@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import secrets
 import socket
+import ssl
 import threading
 import time
 import urllib.parse
+import urllib.request
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -20,6 +25,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import av
+import numpy as np
 import websockets
 from websockets.asyncio.server import ServerConnection, serve as ws_serve
 
@@ -132,6 +139,80 @@ def detect_lan_ip() -> str:
     return "127.0.0.1"
 
 
+def ensure_mobile_tls_cert(cert_dir: Path | None = None) -> tuple[Path, Path]:
+    """Generate a self-signed TLS cert with LAN IP + localhost SAN so Chrome enables Mic & Screen Share."""
+    cdir = cert_dir or (DATA_DIR / "certs")
+    cdir.mkdir(parents=True, exist_ok=True)
+    cert_path = cdir / "jarvis_mobile.crt"
+    key_path = cdir / "jarvis_mobile.key"
+    lan_ip = detect_lan_ip()
+    ip_marker = cdir / ".lan_ip"
+    if cert_path.is_file() and key_path.is_file() and ip_marker.is_file() and ip_marker.read_text().strip() == lan_ip:
+        return cert_path, key_path
+
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "JARVIS Mobile HUD")])
+    sans: list[x509.GeneralName] = [
+        x509.DNSName("localhost"),
+        x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+    ]
+    try:
+        if lan_ip != "127.0.0.1":
+            sans.append(x509.IPAddress(ipaddress.ip_address(lan_ip)))
+    except ValueError:
+        pass
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=825))
+        .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    key_bytes = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.TraditionalOpenSSL,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    key_path.write_bytes(key_bytes)
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError:
+        pass
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    ip_marker.write_text(lan_ip, encoding="utf-8")
+    return cert_path, key_path
+
+
+def _decode_audio_to_pcm16(audio_bytes: bytes) -> bytes:
+    """Decode browser WebM/OGG/MP4/WAV audio bytes into 16 kHz mono PCM16 using PyAV."""
+    if not audio_bytes:
+        return b""
+    buf = io.BytesIO(audio_bytes)
+    chunks: list[np.ndarray] = []
+    with av.open(buf) as container:
+        if not container.streams.audio:
+            return b""
+        stream = container.streams.audio[0]
+        resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=16000)
+        for frame in container.decode(stream):
+            for resampled in resampler.resample(frame):
+                arr = resampled.to_ndarray().reshape(-1).astype(np.int16, copy=False)
+                if arr.size:
+                    chunks.append(arr)
+    return np.concatenate(chunks).tobytes() if chunks else b""
+
+
 @dataclass
 class AndroidCompanionSession:
     """Connected Android Companion APK running JarvisAccessibilityService."""
@@ -169,6 +250,7 @@ class PhoneAgentCoordinator:
         self._recent_actions: deque[dict[str, Any]] = deque(maxlen=20)
         self._recent_messages: deque[dict[str, Any]] = deque(maxlen=30)
         self._latest_screen_nodes: list[dict[str, Any]] = []
+        self._latest_screen_image_b64: str = ""
         self._combat_core = settings.hud_accent == "combat_red"
 
         # Async bridge hooks assigned when WebSocket server starts
@@ -439,8 +521,68 @@ class PhoneAgentCoordinator:
         self._record_message("assistant", reply, meta="CANCELLED")
         return True, reply, plan
 
-    def process_command(self, raw_text: str) -> dict[str, Any]:
-        """Process voice or typed command from the mobile HUD."""
+    def capture_remote_phone_screen(self) -> tuple[bool, str, str, list[dict[str, Any]]]:
+        """Pull live screenshot + UI nodes from connected Android APK WS or ADB device."""
+        target_session: AndroidCompanionSession | None = None
+        with self._lock:
+            for s in self._android_sessions.values():
+                if s.accessibility_enabled:
+                    target_session = s
+                    break
+            if target_session is None and self._android_sessions:
+                target_session = next(iter(self._android_sessions.values()))
+
+        if target_session is not None and target_session.ws is not None and self._ws_loop is not None:
+            rpc_id = f"scr_{secrets.token_hex(4)}"
+            packet = json.dumps({"type": "capture_screen", "action_id": rpc_id})
+
+            async def _ask_screen() -> dict[str, Any]:
+                fut: asyncio.Future[dict[str, Any]] = self._ws_loop.create_future()  # type: ignore[union-attr]
+                self._pending_rpc[rpc_id] = fut
+                try:
+                    await target_session.ws.send(packet)  # type: ignore[union-attr]
+                    return await asyncio.wait_for(fut, timeout=8.0)
+                finally:
+                    self._pending_rpc.pop(rpc_id, None)
+
+            try:
+                res = asyncio.run_coroutine_threadsafe(_ask_screen(), self._ws_loop).result(timeout=9.0)
+                img_b64 = str(res.get("image_b64") or "")
+                app_pkg = str(res.get("active_app") or target_session.device_name)
+                nodes = list(res.get("nodes") or [])
+                with self._lock:
+                    if nodes:
+                        self._latest_screen_nodes = nodes
+                    if img_b64:
+                        self._latest_screen_image_b64 = img_b64
+                if nodes:
+                    self._broadcast("screen_nodes", {"nodes": nodes[:40]})
+                return bool(img_b64 or nodes), img_b64, app_pkg, nodes
+            except Exception as exc:
+                logger.debug("WS capture_screen fallback: %s", exc)
+
+        if self._adb.list_devices():
+            ok_img, img_b64, _err = self._adb.screencap_b64()
+            ok_ui, ui_nodes, _ = self._adb.dump_screen()
+            node_dicts = [n.to_dict() for n in ui_nodes] if ok_ui else []
+            with self._lock:
+                if node_dicts:
+                    self._latest_screen_nodes = node_dicts
+                if img_b64:
+                    self._latest_screen_image_b64 = img_b64
+            if ok_img or node_dicts:
+                return True, img_b64, "Android ADB Screen", node_dicts
+
+        return False, "", "", []
+
+    def process_command(
+        self,
+        raw_text: str,
+        screen_image_b64: str = "",
+        active_app: str = "",
+        nodes: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Process voice or typed command from the mobile HUD (optionally with shared screen context)."""
         text = raw_text.strip()
         if not text:
             return {"reply": "", "pending_actions": [], "executed": False}
@@ -514,11 +656,57 @@ class PhoneAgentCoordinator:
                 "plan": plan.to_dict(),
             }
 
-        # Fallback to AI Brain (Gemini + Ollama) with mobile tools bound!
+        # Fallback to AI Brain (Gemini + Ollama) with mobile tools & optional shared screen image!
         if self._assistant is None:
             reply = "AI Brain offline in standalone bridge mode. Connect Desktop JARVIS assistant for conversational AI."
             self._record_message("assistant", reply, meta="OFFLINE")
             return {"reply": reply, "pending_actions": [], "executed": False}
+
+        if screen_image_b64 and len(screen_image_b64) > 64 and has_gemini_api_key() and self._assistant.settings.ai_provider == "gemini":
+            # Answer visual screen-share questions directly with Gemini Vision
+            try:
+                vis_prompt = (
+                    f"You are J.A.R.V.I.S. talking naturally like a close friend.\n"
+                    f"Look closely at the user's shared screen below ({active_app or 'Screen Share'}) and answer what they asked in 1-3 crisp sentences matching their language (Hinglish/Hindi/English).\n"
+                    f"User said: {text}"
+                )
+                clean_b64 = screen_image_b64.split(",", 1)[-1].strip()
+                payload = json.dumps(
+                    {
+                        "contents": [
+                            {
+                                "parts": [
+                                    {"text": vis_prompt},
+                                    {"inline_data": {"mime_type": "image/jpeg", "data": clean_b64}},
+                                ]
+                            }
+                        ],
+                        "generationConfig": {"temperature": 0.45, "maxOutputTokens": 240},
+                    }
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={urllib.parse.quote(get_gemini_api_key())}",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=14.0) as resp:
+                    raw_vis = json.loads(resp.read().decode("utf-8"))
+                vis_reply = raw_vis["candidates"][0]["content"]["parts"][0]["text"].strip()
+                if vis_reply:
+                    self._assistant.memory.add_user_message(text)
+                    self._assistant.memory.add_assistant_message(vis_reply, provider="gemini-vision", model="gemini-3.1-flash-lite")
+                    self._record_message("assistant", vis_reply, meta="GEMINI-VISION")
+                    return {
+                        "reply": vis_reply,
+                        "provider": "gemini-vision",
+                        "model": "gemini-3.1-flash-lite",
+                        "pending_actions": [],
+                        "await_voice_confirm": False,
+                        "executed": False,
+                    }
+            except Exception as exc:
+                logger.warning("Mobile multimodal screen query fallback: %s", exc)
 
         self._broadcast("state_change", {"state": "THINKING"})
         staged_plans: list[MobileActionPlan] = []
@@ -575,9 +763,84 @@ class PhoneAgentCoordinator:
             "executed": executed_any,
         }
 
+    def process_voice_audio(
+        self,
+        audio_bytes: bytes,
+        mime_type: str = "audio/webm",
+        screen_image_b64: str = "",
+        active_app: str = "",
+        stt_engine: Any = None,
+    ) -> dict[str, Any]:
+        """Process raw recorded voice directly via Gemini multimodal (~1s, skipping slow STT)."""
+        if not audio_bytes:
+            return {"transcript": "", "reply": "", "pending_actions": [], "executed": False}
+        if self._assistant is None:
+            return {
+                "transcript": "",
+                "reply": "AI Brain offline in standalone bridge mode.",
+                "pending_actions": [],
+                "executed": False,
+            }
+
+        self._broadcast("state_change", {"state": "THINKING"})
+        history = self._assistant.memory.get_window_turns()
+        runtime_ctx = self._assistant.build_runtime_context()
+
+        res = self._assistant.ai_manager.generate_from_audio(
+            audio_bytes,
+            mime_type=mime_type,
+            history=history,
+            runtime_context=runtime_ctx,
+            extra_system_note=MOBILE_SYSTEM_NOTE,
+            screen_image_b64=screen_image_b64,
+        )
+
+        if res.fallback_needed:
+            # Offline or Ollama active: decode audio to 16k PCM16 via PyAV + local faster-whisper
+            try:
+                from voice.speech_to_text import SpeechToTextEngine
+
+                pcm16 = audio_bytes[44:] if (mime_type == "audio/wav" and audio_bytes[:4] == b"RIFF") else _decode_audio_to_pcm16(audio_bytes)
+                engine = stt_engine or SpeechToTextEngine(model_size=self._settings.stt_model)
+                stt_res = engine.transcribe_pcm16(pcm16, sample_rate=16000)
+                transcript = stt_res.text.strip()
+            except Exception as exc:
+                self._broadcast("state_change", {"state": "IDLE"})
+                return {"transcript": "", "reply": f"Voice fallback failed: {exc}", "pending_actions": [], "executed": False}
+            if not transcript:
+                self._broadcast("state_change", {"state": "IDLE"})
+                return {"transcript": "", "reply": "", "pending_actions": [], "executed": False}
+            out = self.process_command(transcript, screen_image_b64=screen_image_b64, active_app=active_app)
+            out["transcript"] = transcript
+            return out
+
+        transcript = (res.transcript or "[Voice]").strip()
+        if res.intent == "command" and transcript and transcript != "[Voice]":
+            self._broadcast("state_change", {"state": "IDLE"})
+            out = self.process_command(transcript, screen_image_b64=screen_image_b64, active_app=active_app)
+            out["transcript"] = transcript
+            return out
+
+        reply = res.reply.strip() or "Haan bolo!"
+        self._record_message("user", transcript)
+        self._assistant.memory.add_user_message(transcript)
+        self._assistant.memory.add_assistant_message(reply, provider=res.provider, model=res.model)
+        self._record_message("assistant", reply, meta=f"{res.provider.upper()}/{res.model} VOICE")
+        self._broadcast("state_change", {"state": "IDLE"})
+        return {
+            "transcript": transcript,
+            "reply": reply,
+            "provider": res.provider,
+            "model": res.model,
+            "latency_ms": res.latency_ms,
+            "pending_actions": [],
+            "await_voice_confirm": False,
+            "executed": False,
+        }
+
 
 class JarvisMobileServer:
-    """Hosts the Obsidian Mobile PWA HTTP API (`port`) + bidirectional WebSocket Bridge (`ws_port`)."""
+    """Hosts the Obsidian Mobile PWA HTTP/HTTPS API (`port`) + bidirectional WebSocket Bridge (`ws_port`)."""
 
     def __init__(
         self,
@@ -586,21 +849,27 @@ class JarvisMobileServer:
         http_port: int = 8765,
         ws_port: int | None = None,
         pairing_path: Path | None = None,
+        enable_tls: bool | None = None,
     ) -> None:
         self.coordinator = coordinator
         self.host = host
         self._requested_http_port = http_port
         self._requested_ws_port = ws_port
+        self._enable_tls = (http_port != 0) if enable_tls is None else bool(enable_tls)
         self.credentials = load_or_create_pairing(pairing_path)
 
         self._httpd: ThreadingHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
+        self._httpsd: ThreadingHTTPServer | None = None
+        self._https_thread: threading.Thread | None = None
         self._ws_loop: asyncio.AbstractEventLoop | None = None
         self._ws_thread: threading.Thread | None = None
         self._ws_stop_event: asyncio.Event | None = None
 
         self.http_port: int = 0
         self.ws_port: int = 0
+        self.https_port: int = 0
+        self.wss_port: int = 0
         self._running = False
         self._video_lock = threading.Lock()
         self._video_state: dict[str, Any] = {
@@ -739,10 +1008,26 @@ class JarvisMobileServer:
     ) -> dict[str, Any]:
         """Analyze live shared screen screenshot + UI nodes and return actionable next-step suggestions."""
         q = question.strip() or "Look at my current screen and tell me concisely what I should do next."
-        node_list = nodes if nodes is not None else self.coordinator.bridge_status().get("latest_screen_nodes", [])
+        captured_img = image_b64
+        captured_app = active_app
+        node_list = nodes
+
+        # Auto-capture live phone screenshot over Android WS or ADB when browser couldn't attach a frame
+        if not (captured_img and len(captured_img) > 64):
+            ok_cap, rem_img, rem_app, rem_nodes = self.coordinator.capture_remote_phone_screen()
+            if ok_cap:
+                if rem_img:
+                    captured_img = rem_img
+                if rem_app and not captured_app:
+                    captured_app = rem_app
+                if rem_nodes and not node_list:
+                    node_list = rem_nodes
+
+        if node_list is None:
+            node_list = self.coordinator.bridge_status().get("latest_screen_nodes", [])
         labels = [str(n.get("label") or n.get("text") or n.get("content_desc") or "").strip() for n in (node_list or [])]
         labels = [x for x in labels if x][:35]
-        ctx_text = f"Active app: {active_app or 'Unknown'}\nVisible elements: {', '.join(labels) if labels else 'None reported'}\nUser question: {q}"
+        ctx_text = f"Active app: {captured_app or 'Unknown'}\nVisible elements: {', '.join(labels) if labels else 'None reported'}\nUser question: {q}"
 
         if has_gemini_api_key():
             api_key = get_gemini_api_key()
@@ -757,8 +1042,8 @@ class JarvisMobileServer:
                     )
                 }
             ]
-            if image_b64 and len(image_b64) > 64:
-                clean_b64 = image_b64.split(",", 1)[-1].strip()
+            if captured_img and len(captured_img) > 64:
+                clean_b64 = captured_img.split(",", 1)[-1].strip()
                 parts.append({"inline_data": {"mime_type": "image/jpeg", "data": clean_b64}})
             payload = json.dumps({"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.3, "maxOutputTokens": 260}}).encode("utf-8")
             try:
@@ -775,7 +1060,9 @@ class JarvisMobileServer:
                 parsed = json.loads(txt) if txt.startswith("{") else {"suggestion": txt, "next_command": ""}
                 return {
                     "ok": True,
-                    "provider": "gemini-vision" if image_b64 else "gemini",
+                    "provider": "gemini-vision" if captured_img else "gemini",
+                    "image_b64": captured_img if len(captured_img) > 64 else "",
+                    "active_app": captured_app,
                     "suggestion": str(parsed.get("suggestion", txt)).strip(),
                     "next_command": str(parsed.get("next_command", "")).strip(),
                 }
@@ -789,13 +1076,17 @@ class JarvisMobileServer:
             return {
                 "ok": True,
                 "provider": "screen-tree",
-                "suggestion": f"On screen ({active_app or 'Active App'}), I see: {top}. Tell me which option to tap, or say '{cmd}'.",
+                "image_b64": captured_img if len(captured_img) > 64 else "",
+                "active_app": captured_app,
+                "suggestion": f"On screen ({captured_app or 'Active App'}), I see: {top}. Tell me which option to tap, or say '{cmd}'.",
                 "next_command": cmd,
             }
         return {
             "ok": True,
             "provider": "local",
-            "suggestion": "Screen Share ready. Open any app on your phone (or grant Display/Accessibility) and ask me 'Aage kya karu?'.",
+            "image_b64": "",
+            "active_app": captured_app,
+            "suggestion": "Screen Share could not read any screen yet. Pair APK (Accessibility ON) or ADB, OR click Share Screen on HTTPS (`https://` link in Settings).",
             "next_command": "Read screen",
         }
 
@@ -1057,14 +1348,35 @@ class JarvisMobileServer:
                     return
 
                 if path == "/api/bootstrap":
+                    lan_ip = detect_lan_ip()
                     self._send_json(
                         HTTPStatus.OK,
                         {
                             "ws_port": server_ref.ws_port,
+                            "wss_port": server_ref.wss_port,
+                            "https_port": server_ref.https_port,
+                            "https_url": (
+                                f"https://{lan_ip}:{server_ref.https_port}/?token={server_ref.credentials.token}"
+                                if server_ref.https_port
+                                else ""
+                            ),
                             "apk_ready": _resolve_apk_path() is not None,
                             "bridge": server_ref.coordinator.bridge_status(),
                             "apps": server_ref.coordinator.app_catalog(),
                             "messages": server_ref.coordinator.recent_messages(),
+                        },
+                    )
+                    return
+
+                if path == "/api/screen/live_frame":
+                    ok_cap, img_b64, app_pkg, ui_nodes = server_ref.coordinator.capture_remote_phone_screen()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": ok_cap,
+                            "image_b64": img_b64,
+                            "active_app": app_pkg,
+                            "nodes": ui_nodes[:40],
                         },
                     )
                     return
@@ -1141,7 +1453,31 @@ class JarvisMobileServer:
 
                 if path == "/api/chat":
                     text = str(body.get("text", "")).strip()
-                    result = server_ref.coordinator.process_command(text)
+                    result = server_ref.coordinator.process_command(
+                        text,
+                        screen_image_b64=str(body.get("screen_image_b64", "")),
+                        active_app=str(body.get("active_app", "")),
+                        nodes=body.get("nodes") if isinstance(body.get("nodes"), list) else None,
+                    )
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if path == "/api/voice_chat":
+                    raw_audio_b64 = str(body.get("audio_b64", "")).strip()
+                    mime = str(body.get("mime_type", "audio/webm")).strip() or "audio/webm"
+                    if "," in raw_audio_b64:
+                        raw_audio_b64 = raw_audio_b64.split(",", 1)[1]
+                    try:
+                        audio_bytes = base64.b64decode(raw_audio_b64)
+                    except Exception:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid audio_b64"})
+                        return
+                    result = server_ref.coordinator.process_voice_audio(
+                        audio_bytes,
+                        mime_type=mime,
+                        screen_image_b64=str(body.get("screen_image_b64", "")),
+                        active_app=str(body.get("active_app", "")),
+                    )
                     self._send_json(HTTPStatus.OK, result)
                     return
 
@@ -1271,6 +1607,30 @@ class JarvisMobileServer:
         )
         self._http_thread.start()
 
+        ssl_ctx: ssl.SSLContext | None = None
+        if self._enable_tls:
+            try:
+                cert_path, key_path = ensure_mobile_tls_cert()
+                ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ssl_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+                tls_port = self.http_port + 2
+                try:
+                    self._httpsd = _ReusableHTTPServer((self.host, tls_port), _Handler)
+                except OSError:
+                    self._httpsd = _ReusableHTTPServer((self.host, 0), _Handler)
+                self._httpsd.socket = ssl_ctx.wrap_socket(self._httpsd.socket, server_side=True)
+                self.https_port = int(self._httpsd.server_address[1])
+                self._https_thread = threading.Thread(
+                    target=self._httpsd.serve_forever,
+                    name="jarvis-mobile-https",
+                    daemon=True,
+                )
+                self._https_thread.start()
+            except Exception as exc:
+                logger.warning("HTTPS companion mirror unavailable (%s)", exc)
+                ssl_ctx = None
+                self.https_port = 0
+
         # Start WebSocket server thread for realtime mobile clients & Android Accessibility agent
         ws_ready = threading.Event()
         requested_ws = (
@@ -1305,15 +1665,26 @@ class JarvisMobileServer:
                     ws_server = await ws_serve(_ws_handler, self.host, requested_ws)
                 except OSError:
                     ws_server = await ws_serve(_ws_handler, self.host, 0)
+                wss_server = None
                 try:
                     socks = ws_server.sockets or []
                     self.ws_port = int(socks[0].getsockname()[1]) if socks else 0
+                    if ssl_ctx is not None:
+                        try:
+                            wss_server = await ws_serve(_ws_handler, self.host, self.ws_port + 2, ssl=ssl_ctx)
+                        except OSError:
+                            wss_server = await ws_serve(_ws_handler, self.host, 0, ssl=ssl_ctx)
+                        wsocks = wss_server.sockets or []
+                        self.wss_port = int(wsocks[0].getsockname()[1]) if wsocks else 0
                     ws_ready.set()
                     assert self._ws_stop_event is not None
                     await self._ws_stop_event.wait()
                 finally:
                     ws_server.close()
                     await ws_server.wait_closed()
+                    if wss_server is not None:
+                        wss_server.close()
+                        await wss_server.wait_closed()
 
             try:
                 loop.run_until_complete(_serve_main())
@@ -1325,7 +1696,13 @@ class JarvisMobileServer:
         ws_ready.wait(timeout=5.0)
 
         self._running = True
-        logger.info("JARVIS Mobile Bridge active: HTTP=%d, WS=%d", self.http_port, self.ws_port)
+        logger.info(
+            "JARVIS Mobile Bridge active: HTTP=%d, WS=%d, HTTPS=%d, WSS=%d",
+            self.http_port,
+            self.ws_port,
+            self.https_port,
+            self.wss_port,
+        )
         return self.http_port, self.ws_port
 
     async def _handle_client_socket(self, websocket: ServerConnection) -> None:
@@ -1377,7 +1754,7 @@ class JarvisMobileServer:
                     with self.coordinator._lock:
                         self.coordinator._latest_screen_nodes = nodes
                     self.coordinator._broadcast("screen_nodes", {"nodes": nodes[:40]})
-                elif mtype == "execution_result":
+                elif mtype in ("execution_result", "capture_screen_result"):
                     aid = str(msg.get("action_id") or "")
                     fut = self.coordinator._pending_rpc.get(aid)
                     if fut is not None and not fut.done():
@@ -1405,6 +1782,13 @@ class JarvisMobileServer:
             except Exception:
                 pass
             self._httpd = None
+        if self._httpsd is not None:
+            try:
+                self._httpsd.shutdown()
+                self._httpsd.server_close()
+            except Exception:
+                pass
+            self._httpsd = None
         if self._ws_loop is not None and self._ws_stop_event is not None and not self._ws_loop.is_closed():
             try:
                 self._ws_loop.call_soon_threadsafe(self._ws_stop_event.set)

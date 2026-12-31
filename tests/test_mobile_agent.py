@@ -695,6 +695,113 @@ def test_multi_clip_ranking_crop_export_and_screen_share_analyze(tmp_path: Path,
     assert not parse_mobile_command("kaise open").handled
 
     app_js = (Path(__file__).resolve().parent.parent / "mobile" / "webapp" / "app.js").read_text(encoding="utf-8")
-    assert "startBargeInMonitor" in app_js
     assert "window.__jarvisBargeIn" in app_js
-    assert "state.liveSession || state.handsFree || needsConfirmFollowUp" in app_js
+    assert "startDirectVoiceEngine" in app_js
+    assert "/api/voice_chat" in app_js
+    assert "captureActiveScreenIfAny" in app_js
+
+    # Extended CapCut timeline editing commands work in Hinglish & English
+    for phrase, expected_target in (
+        ("pehla video select karo", None),
+        ("text add karo", "Text"),
+        ("effect lagao", "Effects"),
+        ("speed badhao", "Speed"),
+        ("overlay lagao", "Overlay"),
+        ("crop karo", "Edit"),
+    ):
+        r = parse_mobile_command(phrase)
+        assert r.handled and r.plan is not None
+        if expected_target:
+            assert r.plan.target == expected_target
+
+
+def test_mobile_direct_voice_chat_tls_https_and_remote_screen_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify /api/voice_chat direct audio, HTTPS/WSS TLS cert mirror, and WS remote screen capture."""
+    import base64
+    import io
+    import ssl
+    import wave
+
+    from config.settings import JarvisSettings
+    from core.ai_manager import AudioTurnResult
+    from core.assistant import JarvisAssistant
+    from core.hardware import HardwareProfile
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-mobile")
+    settings = JarvisSettings(ai_provider="gemini", mobile_bridge_enabled=True)
+    hw = HardwareProfile(
+        os_name="Ubuntu",
+        kernel="7.0",
+        architecture="x86_64",
+        hostname="box",
+        cpu_model="i5",
+        cpu_cores_physical=4,
+        cpu_cores_logical=4,
+        ram_total_gb=16.0,
+        gpu_name="None",
+        has_cuda=False,
+        compute_mode="CPU Mode",
+        has_battery=False,
+        battery_note="AC",
+        display_session="WAYLAND",
+        screen_resolution="1920x1080",
+        cameras=[],
+        audio_inputs=[],
+        audio_outputs=[],
+        ollama_installed=False,
+        ollama_running=False,
+        ollama_models=[],
+    )
+    asst = JarvisAssistant(settings, hw)
+    coord = PhoneAgentCoordinator(asst, settings)
+
+    monkeypatch.setattr(
+        asst.ai_manager,
+        "generate_from_audio",
+        lambda audio_bytes, mime_type="audio/wav", **kwargs: AudioTurnResult(
+            transcript="CapCut open karo",
+            intent="command",
+            reply="",
+            provider="gemini",
+            model="gemini-3.1-flash-lite",
+            latency_ms=42,
+        )
+        if b"CMD_CAPCUT" in audio_bytes
+        else AudioTurnResult(
+            transcript="kaise ho yaar",
+            intent="chat",
+            reply="Sab badhiya bhai! Tu suna?",
+            provider="gemini",
+            model="gemini-3.1-flash-lite",
+            latency_ms=38,
+        ),
+    )
+
+    server = JarvisMobileServer(coord, host="127.0.0.1", http_port=8965, pairing_path=tmp_path / "pair_tls.json", enable_tls=True)
+    http_port, ws_port = server.start()
+    try:
+        assert server.https_port > 0 and server.wss_port > 0
+        tls_ctx = ssl._create_unverified_context()
+        with urllib.request.urlopen(f"https://127.0.0.1:{server.https_port}/api/health", timeout=5.0, context=tls_ctx) as r:
+            assert r.status == 200 and json.loads(r.read().decode())["status"] == "ok"
+
+        tok = server.credentials.token
+        # Direct chat audio -> instant reply without STT roundtrip
+        code, v_chat = _http_json(
+            f"http://127.0.0.1:{http_port}/api/voice_chat",
+            method="POST",
+            body={"audio_b64": base64.b64encode(b"CHAT_HELLO").decode(), "mime_type": "audio/webm"},
+            token=tok,
+        )
+        assert code == 200 and v_chat["transcript"] == "kaise ho yaar" and "Sab badhiya" in v_chat["reply"]
+
+        # Direct command audio -> automatically launches CapCut mobile plan!
+        code2, v_cmd = _http_json(
+            f"http://127.0.0.1:{http_port}/api/voice_chat",
+            method="POST",
+            body={"audio_b64": base64.b64encode(b"CMD_CAPCUT").decode(), "mime_type": "audio/webm"},
+            token=tok,
+        )
+        assert code2 == 200 and v_cmd["transcript"] == "CapCut open karo" and "Capcut" in v_cmd["reply"] or "CapCut" in v_cmd["reply"]
+    finally:
+        server.stop()

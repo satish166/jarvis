@@ -544,10 +544,8 @@ class JarvisFloatingLiveService : Service() {
             runCatching {
                 val rec = SpeechRecognizer.createSpeechRecognizer(this)
                 bargeInRecognizer = rec
-                val bargeRe = Regex(
-                    "(?:^|\\b)(suno\\s+jarvis|hey\\s+jarvis|ok\\s+jarvis|jarvis\\s+suno|ruko\\s+jarvis|stop\\s+jarvis|band\\s+karo|bas\\s+karo|ruko|jarvis|stop|chup)(?:\\b|$)(.*)",
-                    RegexOption.IGNORE_CASE,
-                )
+                var cutOffSpeech = false
+                var lastSpoken = ""
                 rec.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {}
                     override fun onBeginningOfSpeech() {}
@@ -555,39 +553,50 @@ class JarvisFloatingLiveService : Service() {
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() {}
                     override fun onError(error: Int) {
+                        if (cutOffSpeech) {
+                            cutOffSpeech = false
+                            stopBargeInDuringSpeech()
+                            continuousMode = true
+                            val tail = lastSpoken.trim()
+                            val pureStop = tail.isBlank() || Regex("^(?:ruko|ruk|stop|chup|band\\s*karo|bas\\s*karo)$", RegexOption.IGNORE_CASE).matches(tail)
+                            if (!pureStop) handleVoiceCommand(tail) else startSingleListen()
+                            return
+                        }
                         if (isSpeakingTts && isRunning && bargeInRecognizer === rec) {
-                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInDuringSpeech() }, 450L)
+                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInDuringSpeech() }, 420L)
                         }
                     }
 
-                    private fun checkHits(list: List<String>?): Boolean {
-                        if (!isSpeakingTts || list.isNullOrEmpty()) return false
-                        for (txt in list) {
-                            val m = bargeRe.find(txt.trim()) ?: continue
-                            val tail = m.groupValues.getOrNull(2)?.trim(' ', ',', '.', ':', ';', '-').orEmpty()
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val part = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                        if (part.length < 2) return
+                        lastSpoken = part
+                        if (!cutOffSpeech && isSpeakingTts) {
+                            // Any user speech immediately interrupts TTS while recognizer finishes hearing their full phrase!
+                            cutOffSpeech = true
+                            isSpeakingTts = false
+                            runCatching { tts?.stop() }
+                            setOrbUiState("LISTENING", "Hearing: $part")
+                        } else if (cutOffSpeech) {
+                            mainHandler.post { transcriptTxt?.text = "Hearing: $part" }
+                        }
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        val full = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                        val chosen = full.ifEmpty { lastSpoken }
+                        if (cutOffSpeech || (isSpeakingTts && chosen.length >= 2)) {
+                            cutOffSpeech = false
                             isSpeakingTts = false
                             runCatching { tts?.stop() }
                             stopBargeInDuringSpeech()
                             continuousMode = true
-                            val pureStop = tail.isBlank() || Regex("^(?:ruko|ruk|stop|chup|band\\s*karo|bas\\s*karo)$", RegexOption.IGNORE_CASE).matches(tail)
-                            if (!pureStop) {
-                                handleVoiceCommand(tail)
-                            } else {
-                                startSingleListen()
-                            }
-                            return true
+                            val pureStop = chosen.isBlank() || Regex("^(?:ruko|ruk|stop|chup|band\\s*karo|bas\\s*karo)$", RegexOption.IGNORE_CASE).matches(chosen)
+                            if (!pureStop) handleVoiceCommand(chosen) else startSingleListen()
+                            return
                         }
-                        return false
-                    }
-
-                    override fun onPartialResults(partialResults: Bundle?) {
-                        checkHits(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
-                    }
-
-                    override fun onResults(results: Bundle?) {
-                        val hit = checkHits(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
-                        if (!hit && isSpeakingTts && isRunning && bargeInRecognizer === rec) {
-                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInDuringSpeech() }, 250L)
+                        if (isSpeakingTts && isRunning && bargeInRecognizer === rec) {
+                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInDuringSpeech() }, 240L)
                         }
                     }
 
@@ -597,6 +606,8 @@ class JarvisFloatingLiveService : Service() {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
                 }
                 rec.startListening(ri)
             }
@@ -775,6 +786,15 @@ class JarvisFloatingLiveService : Service() {
     }
 
     private fun triggerScreenSuggestion() {
+        val acc = JarvisAccessibilityService.instance
+        if (acc == null) {
+            setOrbUiState("IDLE", "Accessibility Permission OFF — Settings me 'JARVIS Phone Agent' ON karein.")
+            speak("Accessibility permission off hai. Settings me Jarvis Phone Agent on karein tab screen share chalega.")
+            runCatching {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            return
+        }
         setOrbUiState("THINKING", "Reading live screen & checking next steps...")
         ioExecutor.execute {
             val res = JarvisLocalEngine.analyzeLiveScreen(

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import threading
 import time
+import wave
 
 from PySide6.QtCore import QObject, QPointF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QKeySequence, QPainter, QPen, QPixmap, QRadialGradient, QShortcut
@@ -25,8 +27,8 @@ from PySide6.QtGui import QGuiApplication
 
 from automation.media_control import control_media
 from automation.system_control import list_top_processes
-from config.settings import JarvisSettings, save_settings
-from core.ai_manager import AIManager, AIResponse
+from config.settings import JarvisSettings, has_gemini_api_key, save_settings
+from core.ai_manager import AIManager, AIResponse, AudioTurnResult
 from core.assistant import JarvisAssistant
 from core.conversation import ConversationMemory, ConversationTurn
 from core.desktop_integration import set_autostart_enabled
@@ -82,6 +84,45 @@ class _AIWorker(QObject):
             cancel_event=self._cancel_event,
         )
         self.response_ready.emit(response)
+
+
+class _DirectAudioWorker(QObject):
+    """Send raw PCM WAV audio straight to Gemini (~1s), falling back to Whisper STT only when needed."""
+
+    finished_audio = Signal(object, bytes, int)
+
+    def __init__(
+        self,
+        ai_manager: AIManager,
+        pcm_bytes: bytes,
+        sample_rate: int,
+        history: list[ConversationTurn],
+        runtime_context: str,
+        cancel_event: threading.Event,
+    ) -> None:
+        super().__init__()
+        self._ai_manager = ai_manager
+        self._pcm_bytes = pcm_bytes
+        self._sample_rate = sample_rate
+        self._history = history
+        self._runtime_context = runtime_context
+        self._cancel_event = cancel_event
+
+    def run(self) -> None:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(self._sample_rate)
+            wf.writeframes(self._pcm_bytes)
+        res = self._ai_manager.generate_from_audio(
+            buf.getvalue(),
+            mime_type="audio/wav",
+            history=self._history,
+            runtime_context=self._runtime_context,
+            cancel_event=self._cancel_event,
+        )
+        self.finished_audio.emit(res, self._pcm_bytes, self._sample_rate)
 
 
 class _HardwareMatrixView(QWidget):
@@ -472,10 +513,17 @@ class JarvisDashboard(QMainWindow):
         vm.transcribing_changed.connect(self._on_voice_transcribing_changed)
         vm.speaking_changed.connect(self._on_voice_speaking_changed)
         vm.transcript_ready.connect(self._on_voice_transcript)
+        vm.audio_captured.connect(self._on_voice_audio_captured)
+        vm.barge_in_detected.connect(self._on_voice_barge_in)
         vm.devices_changed.connect(lambda _i, _o: self._sync_voice_status_ui())
         vm.status_message.connect(lambda msg: self._right_panel.push_activity("INFO", msg))
         vm.error_occurred.connect(self._on_voice_error)
+        self._sync_direct_audio_mode()
         self._sync_voice_status_ui()
+
+    def _sync_direct_audio_mode(self) -> None:
+        use_direct = self._settings.ai_provider == "gemini" and has_gemini_api_key()
+        self._voice_manager.set_direct_audio_mode(use_direct)
 
     def _sync_voice_status_ui(self) -> None:
         has_mic = self._voice_manager.has_real_microphone()
@@ -547,6 +595,7 @@ class JarvisDashboard(QMainWindow):
     def _sync_wake_word_listener(self) -> None:
         speaking_barge_in = (
             self._voice_manager.is_speaking()
+            and not self._voice_manager.is_barge_in_monitoring()
             and not self._mic_muted
             and not self._paused
             and self._voice_manager.has_real_microphone()
@@ -690,6 +739,79 @@ class JarvisDashboard(QMainWindow):
     def _on_voice_transcript(self, text: str, lang: str) -> None:
         self._right_panel.push_activity("OK", f"Voice STT [{lang or 'auto'}]: {text[:48]}")
         self._handle_command(text)
+
+    def _on_voice_barge_in(self) -> None:
+        if self._ai_cancel_event is not None:
+            self._ai_cancel_event.set()
+        self._right_panel.push_activity("WARN", "Interrupted by your speech — listening now")
+
+    def _on_voice_audio_captured(self, pcm_bytes: bytes, sample_rate: int) -> None:
+        if self._ai_thread is not None and self._ai_thread.isRunning():
+            self._stop_generation()
+
+        history = self._memory.get_window_turns()
+        runtime_ctx = self._build_runtime_context()
+        self._ai_cancel_event = threading.Event()
+        self._center_panel.set_busy(True)
+        self._center_panel.set_state(AssistantState.THINKING)
+        self._right_panel.set_brain_busy(True, "Direct Voice AI...")
+
+        thread = QThread(self)
+        worker = _DirectAudioWorker(
+            self._ai_manager,
+            pcm_bytes,
+            sample_rate,
+            history,
+            runtime_ctx,
+            self._ai_cancel_event,
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished_audio.connect(self._on_direct_audio_ready)
+        worker.finished_audio.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._clear_ai_thread_refs)
+        self._ai_thread = thread
+        self._ai_worker = worker
+        thread.start()
+
+    def _on_direct_audio_ready(self, result: AudioTurnResult, pcm_bytes: bytes, sample_rate: int) -> None:
+        self._voice_manager.finish_direct_audio()
+        self._center_panel.set_busy(False)
+        self._right_panel.set_brain_busy(False)
+
+        if result.fallback_needed:
+            # Offline or Ollama active: smoothly run Whisper STT -> normal command/AI flow
+            self._right_panel.push_activity("INFO", "Direct audio fallback -> local STT/Ollama")
+            stt_res = self._voice_manager.stt_engine.transcribe_pcm16(pcm_bytes, sample_rate=sample_rate)
+            if stt_res.text:
+                self._handle_command(stt_res.text)
+            else:
+                self._voice_manager.resume_continuous_listening()
+            return
+
+        transcript = (result.transcript or "[Voice]").strip()
+        if result.intent == "command" and transcript and transcript != "[Voice]":
+            self._handle_command(transcript)
+            return
+
+        self._center_panel.add_message("USER", transcript, is_user=True)
+        if not self._command_history or self._command_history[-1] != transcript:
+            self._command_history.append(transcript)
+            self._bottom_dock.set_history(self._command_history)
+        self._memory.add_user_message(transcript)
+
+        reply = result.reply.strip() or "Haan bolo, sun raha hoon!"
+        self._memory.add_assistant_message(reply, provider=result.provider, model=result.model)
+        badge = f"{result.provider.upper()}/{result.model} (VOICE)"
+        self._center_panel.add_message("JARVIS", reply, meta_suffix=badge)
+        self._sync_core_telemetry()
+        self._right_panel.push_activity("OK", f"Direct Voice {result.model} • {result.latency_ms}ms")
+        if self._settings.auto_speak_responses and self._voice_manager.has_real_speaker():
+            self._voice_manager.enqueue_speech(reply)
+        elif not self._voice_manager.is_speaking():
+            self._voice_manager.resume_continuous_listening()
 
     def _on_voice_error(self, msg: str) -> None:
         self._right_panel.push_activity("WARN", msg)
@@ -918,12 +1040,19 @@ class JarvisDashboard(QMainWindow):
         if self._mobile_server is not None and self._mobile_server.is_running:
             url = self._mobile_server.lan_url()
             apk_url = url.replace("/?token=", "/download/jarvis-phone-agent.apk?token=")
+            https_line = ""
+            if getattr(self._mobile_server, "https_port", 0):
+                https_url = url.replace("http://", "https://").replace(
+                    f":{self._mobile_server.http_port}/", f":{self._mobile_server.https_port}/"
+                )
+                https_line = f"   HTTPS (For Mic Direct-Voice & Chrome Screen Share): {https_url}\n"
             pin = self._mobile_server.credentials.pin
             ws_port = self._mobile_server.ws_port
             status = self._mobile_coordinator.bridge_status()
             info = QLabel(
-                f"1. Open this URL in Chrome on your Android phone (same Wi-Fi):\n"
+                f"1. Open this URL in Chrome on your phone (same Wi-Fi):\n"
                 f"   {url}\n"
+                f"{https_line}"
                 f"   Direct APK Install URL: {apk_url}\n\n"
                 f"2. Or enter Server IP + 6-digit Pairing PIN: {pin}\n"
                 f"   Android Companion WebSocket Port: {ws_port}\n\n"
@@ -985,6 +1114,7 @@ class JarvisDashboard(QMainWindow):
         else:
             self._settings.gemini_model = model_name
         self._ai_manager.update_settings(self._settings)
+        self._sync_direct_audio_mode()
         save_settings(self._settings)
         self._right_panel.refresh_status(self._settings)
         self._sync_core_telemetry()
@@ -1275,6 +1405,7 @@ class JarvisDashboard(QMainWindow):
             self._assistant.update_settings(updated)
             self._assistant.router.reload_custom_commands()
             self._voice_manager.update_settings(updated)
+            self._sync_direct_audio_mode()
             self._wake_listener.set_wake_phrases(updated.wake_phrases)
             self._gesture_ctrl.set_sensitivity(updated.gesture_sensitivity)
             self._gesture_ctrl.set_camera_source(updated.camera_source)

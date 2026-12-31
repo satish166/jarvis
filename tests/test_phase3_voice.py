@@ -263,3 +263,96 @@ def test_suno_jarvis_barge_in_interrupts_speech_and_continues_conversation(
     assert dash._voice_manager.is_voice_session_active() is True
     assert any("current time" in t.content.lower() for t in dash._memory.turns if t.role == "assistant")
     dash.close()
+
+
+def test_any_speech_barge_in_and_direct_gemini_audio(qt_app: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Speaking ANYTHING mid-TTS interrupts immediately; direct audio path skips Whisper when Gemini active."""
+    import io
+    import json as json_mod
+    from core.ai_manager import AIManager
+
+    del qt_app
+    cfg = settings_mod.JarvisSettings(ai_provider="gemini", continuous_voice=True, auto_speak_responses=False)
+
+    class SlowTTS:
+        def set_default_voice(self, _v: str) -> None:
+            pass
+
+        def synthesize_chunks(self, text, voice_name=None, speech_speed=1.0, stop_event=None, frame_ms=40):
+            del text, voice_name, speech_speed, frame_ms
+            chunk = b"\x02\x00" * 640
+            for _ in range(40):
+                if stop_event is not None and stop_event.is_set():
+                    return
+                time.sleep(0.01)
+                yield chunk, 16000
+
+    vm = VoiceManager(cfg, tts_engine=SlowTTS())  # type: ignore[arg-type]
+    barge_hits: list[bool] = []
+    vm.barge_in_detected.connect(lambda: barge_hits.append(True))
+
+    vm.enqueue_speech("Bahut lambi line bol raha hoon abhi...")
+    assert vm.is_speaking() is True
+
+    # Subtle ambient noise below threshold does not interrupt
+    quiet_pcm = (np.ones(640, dtype=np.int16) * 200).tobytes()
+    assert vm.feed_barge_in_pcm16(quiet_pcm) is False
+    assert vm.is_speaking() is True
+
+    # User speaks anything above dynamic threshold (2 consecutive frames -> immediate barge-in)
+    loud_pcm = (np.sin(np.linspace(0, 20, 640)) * 9000).astype(np.int16).tobytes()
+    vm.feed_barge_in_pcm16(loud_pcm)
+    triggered = vm.feed_barge_in_pcm16(loud_pcm)
+    assert triggered is True
+    assert barge_hits == [True]
+    assert vm.is_speaking() is False
+    assert vm.is_voice_session_active() is True
+    vm.shutdown()
+
+    # Direct raw-audio generation bypasses Whisper STT when Gemini key is present
+    monkeypatch.setenv("GEMINI_API_KEY", "unit-test-gemini-key")
+    mgr = AIManager(cfg)
+
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self._raw = json_mod.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=16.0: _FakeResp(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": '{"transcript": "kaise ho bhai", "intent": "chat", "reply": "Mast yaar! Tu suna?"}'
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ),
+    )
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(loud_pcm)
+
+    res = mgr.generate_from_audio(buf.getvalue(), mime_type="audio/wav")
+    assert res.fallback_needed is False
+    assert res.transcript == "kaise ho bhai"
+    assert res.intent == "chat"
+    assert "Mast yaar" in res.reply

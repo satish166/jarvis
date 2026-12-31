@@ -66,6 +66,26 @@
           <button class="q-chip" data-cmd="Send karo" type="button">Send</button>
         </div>
 
+        <div id="screen-share-card" class="screen-share-card hidden">
+          <div class="ss-head">
+            <span class="pill ok" id="ss-mode-pill">SCREEN LIVE</span>
+            <span class="muted tiny" id="ss-status-txt">Ready</span>
+            <div class="ss-actions">
+              <button id="ss-analyze-btn" class="node-chip" type="button">⚡ Next</button>
+              <label class="node-chip" style="cursor:pointer;">
+                📷 Img
+                <input id="screen-file-input" type="file" accept="image/*" hidden />
+              </label>
+              <a id="ss-https-link" class="node-chip hidden" href="#">🔒 HTTPS</a>
+              <button id="ss-stop-btn" class="node-chip" type="button">✕ Stop</button>
+            </div>
+          </div>
+          <div class="ss-media-wrap">
+            <video id="screen-share-video" class="ss-media hidden" autoplay muted playsinline></video>
+            <img id="screen-share-img" class="ss-media hidden" alt="Shared Screen Preview" />
+          </div>
+        </div>
+
         <div id="screen-nodes" class="nodes-strip hidden"></div>
         <div id="confirm-tray" class="confirm-tray hidden"></div>
 

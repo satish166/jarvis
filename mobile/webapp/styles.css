@@ -305,6 +305,43 @@ body.combat-core #combat-btn.active {
   cursor: pointer;
 }
 
+.screen-share-card {
+  flex-shrink: 0;
+  background: rgba(9, 20, 40, 0.9);
+  border: 1px solid rgba(52, 211, 153, 0.36);
+  border-radius: 12px;
+  padding: 6px 8px;
+  margin-bottom: 5px;
+}
+
+.ss-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ss-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ss-media-wrap {
+  margin-top: 5px;
+  display: flex;
+  justify-content: center;
+}
+
+.ss-media {
+  max-height: 110px;
+  max-width: 100%;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  object-fit: contain;
+}
+
 /* Confirm Action Banner */
 .confirm-tray {
   flex-shrink: 0;

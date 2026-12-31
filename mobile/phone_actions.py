@@ -353,6 +353,13 @@ def plan_ui_navigation(action: str, detail: str = "") -> MobileActionPlan:
             MobileActionStep("tap_shutter", {}),
         ]
         summary = "Open phone camera and capture photo"
+    elif clean_act == "tap_first_media":
+        steps = [
+            MobileActionStep("tap_first_media", {}),
+            MobileActionStep("wait_ms", {"ms": 450}),
+            MobileActionStep("find_click_optional", {"queries": ["Add (1)", "Add", "Next"], "partial": True}),
+        ]
+        summary = "Select first video/clip and tap Add"
     elif clean_act == "tap":
         steps = [MobileActionStep("find_click", {"queries": [detail.strip()], "partial": True})]
         summary = f"Tap UI element matching '{detail.strip()}'"
@@ -652,7 +659,9 @@ def parse_mobile_command(raw_text: str) -> MobileRouteResult:
         if target:
             return MobileRouteResult(handled=True, reply=f"Tapping '{target}' on phone.", plan=plan_ui_navigation("tap", target), execute_now=True)
 
-    # 7c. Live CapCut editor UI control (for floating Live Bubble while CapCut is open)
+    # 7c. Live CapCut / Video Editor UI control (works via ADB, WS APK, or Floating Live Orb)
+    if any(k in cleaned for k in ("first video", "pehla video", "pahla video", "top video", "video select", "clip select", "select clip", "select video", "add clip", "add video", "video add", "clip add")):
+        return MobileRouteResult(handled=True, reply="Selecting top video clip & adding to timeline.", plan=plan_ui_navigation("tap_first_media"), execute_now=True)
     if any(k in cleaned for k in ("split", "cut clip", "clip split")) and (any(k in cleaned for k in ("capcut", "clip", "video", "timeline")) or cleaned == "split"):
         return MobileRouteResult(handled=True, reply="Tapping Split in CapCut.", plan=plan_ui_navigation("tap", "Split"), execute_now=True)
     if any(k in cleaned for k in ("auto caption", "captions lagao", "subtitle", "captions")):
@@ -665,8 +674,20 @@ def parse_mobile_command(raw_text: str) -> MobileRouteResult:
         return MobileRouteResult(handled=True, reply="Opening Filters in CapCut.", plan=plan_ui_navigation("tap", "Filters"), execute_now=True)
     if "adjust" in cleaned or "color grade" in cleaned:
         return MobileRouteResult(handled=True, reply="Opening Adjust color controls in CapCut.", plan=plan_ui_navigation("tap", "Adjust"), execute_now=True)
-    if any(k in cleaned for k in ("music lagao", "add audio")) or cleaned in ("audio", "music"):
+    if any(k in cleaned for k in ("music lagao", "add audio", "audio add", "gaana lagao")) or cleaned in ("audio", "music"):
         return MobileRouteResult(handled=True, reply="Opening Audio tools in CapCut.", plan=plan_ui_navigation("tap", "Audio"), execute_now=True)
+    if any(k in cleaned for k in ("text add", "add text", "text lagao", "text likho")) or cleaned == "text":
+        return MobileRouteResult(handled=True, reply="Opening Text tool in CapCut.", plan=plan_ui_navigation("tap", "Text"), execute_now=True)
+    if any(k in cleaned for k in ("effect lagao", "add effect", "effects lagao")) or cleaned in ("effect", "effects"):
+        return MobileRouteResult(handled=True, reply="Opening Effects in CapCut.", plan=plan_ui_navigation("tap", "Effects"), execute_now=True)
+    if any(k in cleaned for k in ("speed badhao", "slow motion", "slow mo", "speed change", "fast karo")) or cleaned == "speed":
+        return MobileRouteResult(handled=True, reply="Opening Speed controls in CapCut.", plan=plan_ui_navigation("tap", "Speed"), execute_now=True)
+    if any(k in cleaned for k in ("overlay lagao", "add overlay")) or cleaned == "overlay":
+        return MobileRouteResult(handled=True, reply="Opening Overlay in CapCut.", plan=plan_ui_navigation("tap", "Overlay"), execute_now=True)
+    if any(k in cleaned for k in ("aspect ratio", "ratio 9", "reel ratio")) or cleaned == "ratio":
+        return MobileRouteResult(handled=True, reply="Opening Aspect Ratio options in CapCut.", plan=plan_ui_navigation("tap", "Aspect ratio"), execute_now=True)
+    if any(k in cleaned for k in ("trim karo", "crop karo", "trim clip", "crop clip")):
+        return MobileRouteResult(handled=True, reply="Opening Edit/Crop tools in CapCut.", plan=plan_ui_navigation("tap", "Edit"), execute_now=True)
 
     # 8. Open app on phone
     m_open = re.match(r"^(?:open|launch|start|switch\s+to)\s+(.+)$", cleaned, flags=re.I)

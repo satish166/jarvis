@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import os
+import re
 import threading
 import time
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -52,6 +56,43 @@ class AIResponse:
     latency_ms: int = 0
     error: str = ""
     ui_actions: tuple[tuple[str, dict[str, Any]], ...] = ()
+
+
+@dataclass(frozen=True)
+class AudioTurnResult:
+    """Single-shot native multimodal audio result (direct speech understanding without slow STT)."""
+
+    transcript: str
+    intent: str  # "chat" | "command"
+    reply: str
+    provider: str
+    model: str
+    latency_ms: int = 0
+    fallback_needed: bool = False
+    quota_exhausted: bool = False
+    fallback_reason: str = ""
+
+
+def _parse_audio_json(raw_text: str) -> tuple[str, str, str]:
+    """Parse Gemini JSON response into (transcript, intent, reply) cleanly."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    candidate = m.group(0) if m else cleaned
+    try:
+        obj = json.loads(candidate)
+        if isinstance(obj, dict):
+            tr = str(obj.get("transcript", "")).strip()
+            intent = str(obj.get("intent", "chat")).strip().lower()
+            if intent not in ("chat", "command"):
+                intent = "chat"
+            rep = str(obj.get("reply", "")).strip()
+            return tr, intent, rep
+    except Exception:
+        pass
+    return "", "chat", cleaned.strip()
 
 
 def _is_quota_or_credit_error(exc: Exception) -> bool:
@@ -389,3 +430,139 @@ class AIManager:
                 error=err_msg,
                 ui_actions=tuple(ui_actions),
             )
+
+    def generate_from_audio(
+        self,
+        audio_bytes: bytes,
+        mime_type: str = "audio/wav",
+        history: list[ConversationTurn] | None = None,
+        runtime_context: str = "",
+        extra_system_note: str = "",
+        screen_image_b64: str = "",
+        cancel_event: threading.Event | None = None,
+    ) -> AudioTurnResult:
+        """Send raw voice audio directly to Gemini multimodal LLM (~1s latency, zero local STT)."""
+        started = time.monotonic()
+        provider = (self._settings.ai_provider or "gemini").strip().lower()
+        api_key = get_gemini_api_key()
+        if provider != "gemini" or not api_key:
+            return AudioTurnResult(
+                transcript="",
+                intent="chat",
+                reply="",
+                provider="fallback",
+                model="",
+                fallback_needed=True,
+                fallback_reason="Gemini inactive or API key missing",
+            )
+        if not audio_bytes:
+            return AudioTurnResult("", "chat", "", "gemini", "", fallback_needed=True, fallback_reason="Empty audio")
+
+        sys_text = (
+            f"{JARVIS_SYSTEM_PROMPT}\n\n"
+            + (f"[MOBILE_AGENT_CONTEXT]\n{extra_system_note.strip()}\n\n" if extra_system_note.strip() else "")
+            + (
+                f"[VERIFIED_RUNTIME_CONTEXT]\n(Use ONLY if user asks about PC hardware/status)\n{runtime_context.strip()}\n\n"
+                if runtime_context.strip()
+                else ""
+            )
+            + "NATIVE VOICE TURN RULES:\n"
+            "You are listening directly to the user's raw voice audio (English, Hindi, or Hinglish).\n"
+            "Respond ONLY with valid JSON containing keys:\n"
+            '- "transcript": exact short phrase the user spoke in their original wording (Latin Hinglish or English or Devanagari Hindi).\n'
+            '- "intent": set "command" ONLY if the user explicitly asks to perform an OS/Desktop/Phone action '
+            "(open/close app, search web, volume, screenshot, settings, files, tap/scroll/type, send WhatsApp/Insta/LinkedIn, CapCut edit/export, red/normal mode); "
+            'for casual chat, greetings (kaise, kaise ho, aur bhai), advice, questions, or talking about what is on shared screen, set "chat".\n'
+            '- "reply": if intent is "chat", give a warm, natural 1-2 sentence friend-style reply matching their exact language/vibe '
+            '(and if a screenshot is attached, directly answer what you see on screen). If intent is "command", leave "reply" short or empty.\n'
+        )
+
+        contents: list[dict[str, Any]] = []
+        for turn in (history or [])[-8:]:
+            role = "user" if turn.role == "user" else "model"
+            contents.append({"role": role, "parts": [{"text": turn.content}]})
+
+        user_parts: list[dict[str, Any]] = [
+            {"text": "Listen to the user's voice audio below and return the single JSON object."},
+        ]
+        if screen_image_b64 and len(screen_image_b64) > 64:
+            clean_img = screen_image_b64.split(",", 1)[-1].strip()
+            user_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": clean_img}})
+        user_parts.append(
+            {
+                "inline_data": {
+                    "mime_type": mime_type,
+                    "data": base64.b64encode(audio_bytes).decode("ascii"),
+                }
+            }
+        )
+        contents.append({"role": "user", "parts": user_parts})
+
+        # Prioritize gemini-3.1-flash-lite first for lowest audio ingestion latency (~1.0s)
+        gemini_model = (self._settings.gemini_model or "gemini-3.5-flash-lite").strip()
+        candidates = list(dict.fromkeys(["gemini-3.1-flash-lite", gemini_model, "gemini-3.5-flash-lite"]))
+        last_exc: Exception | None = None
+        quota_hit = False
+
+        for cand_model in candidates:
+            if cancel_event is not None and cancel_event.is_set():
+                return AudioTurnResult("", "chat", "", "gemini", cand_model, fallback_needed=False)
+            payload = json.dumps(
+                {
+                    "system_instruction": {"parts": [{"text": sys_text}]},
+                    "contents": contents,
+                    "generationConfig": {"temperature": 0.45, "maxOutputTokens": 260},
+                }
+            ).encode("utf-8")
+            try:
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{urllib.parse.quote(cand_model)}:generateContent?key={urllib.parse.quote(api_key)}"
+                )
+                req = urllib.request.Request(
+                    url,
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=16.0) as resp:
+                    raw_obj = json.loads(resp.read().decode("utf-8"))
+                txt = (
+                    raw_obj.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                    .strip()
+                )
+                if not txt:
+                    raise RuntimeError(f"Empty audio response from {cand_model}")
+                transcript, intent, reply = _parse_audio_json(txt)
+                elapsed = int((time.monotonic() - started) * 1000)
+                logger.info("Native Gemini audio [%s] in %d ms: intent=%s tr=%r", cand_model, elapsed, intent, transcript[:50])
+                return AudioTurnResult(
+                    transcript=transcript,
+                    intent=intent,
+                    reply=reply,
+                    provider="gemini",
+                    model=cand_model,
+                    latency_ms=elapsed,
+                    fallback_needed=False,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if _is_quota_or_credit_error(exc):
+                    quota_hit = True
+                    break
+                logger.warning("Gemini direct audio %s failed (%s); trying next.", cand_model, exc)
+
+        return AudioTurnResult(
+            transcript="",
+            intent="chat",
+            reply="",
+            provider="fallback",
+            model="",
+            latency_ms=int((time.monotonic() - started) * 1000),
+            fallback_needed=True,
+            quota_exhausted=quota_hit,
+            fallback_reason=str(last_exc or "Gemini audio unavailable"),
+        )

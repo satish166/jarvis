@@ -174,6 +174,46 @@ class AdbBridge:
         ok, out = self._run("shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1")
         return ok, out or f"Launched {package}"
 
+    def screencap_b64(self, max_edge: int = 720) -> tuple[bool, str, str]:
+        """Capture live Android screen over ADB and return (ok, jpeg_base64, error)."""
+        adb = self.adb_path()
+        if not adb:
+            return False, "", "adb binary not installed"
+        if not self.list_devices():
+            return False, "", "No ADB device connected"
+        cmd = [adb]
+        if self._target_serial:
+            cmd.extend(["-s", self._target_serial])
+        cmd.extend(["shell", "exec-out", "screencap", "-p"])
+        # Note: `adb exec-out screencap -p` is top-level subcommand, not `adb shell exec-out`
+        cmd = [adb]
+        if self._target_serial:
+            cmd.extend(["-s", self._target_serial])
+        cmd.extend(["exec-out", "screencap", "-p"])
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=10.0, check=False)
+            raw = proc.stdout or b""
+            if proc.returncode != 0 or not raw.startswith(b"\x89PNG"):
+                return False, "", (proc.stderr or b"").decode("utf-8", errors="ignore").strip() or "screencap failed"
+            import base64
+            import cv2
+            import numpy as np
+
+            arr = np.frombuffer(raw, dtype=np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if img is None:
+                return False, "", "Failed to decode ADB screenshot PNG"
+            h, w = img.shape[:2]
+            scale = min(1.0, float(max_edge) / float(max(h, w, 1)))
+            if scale < 0.99:
+                img = cv2.resize(img, (max(120, int(w * scale)), max(120, int(h * scale))), interpolation=cv2.INTER_AREA)
+            ok_enc, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
+            if not ok_enc:
+                return False, "", "Failed to encode screenshot JPEG"
+            return True, base64.b64encode(buf.tobytes()).decode("ascii"), ""
+        except Exception as exc:
+            return False, "", str(exc)
+
     def input_text_safe(self, text: str) -> tuple[bool, str]:
         # Escape characters that Android `input text` treats specially
         escaped = (

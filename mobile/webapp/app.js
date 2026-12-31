@@ -13,6 +13,8 @@
   const state = {
     token: queryToken || localStorage.getItem('jarvis_mobile_token') || '',
     wsPort: 0,
+    wssPort: 0,
+    httpsUrl: '',
     ws: null,
     coreState: 'IDLE',
     combatCore: false,
@@ -22,6 +24,8 @@
     liveSession: false,
     screenShareOn: false,
     displayStream: null,
+    manualScreenImageB64: '',
+    micLevel: 0,
     pendingActions: [],
     recognizing: false,
     autoFollowUpArmed: false,
@@ -113,7 +117,7 @@
     waveCtx.clearRect(0, 0, ww, wh);
     const bars = 30;
     const barW = ww / bars;
-    const amp = isBusy ? 0.85 : 0.20;
+    const amp = state.micLevel > 0.05 ? Math.min(1.0, state.micLevel * 1.15) : (isBusy ? 0.85 : 0.20);
     for (let i = 0; i < bars; i++) {
       const n = (Math.sin(t * 3.8 + i * 0.55) + 1) * 0.5;
       const barH = Math.max(3, (n * wh * 0.78) * amp + 3);
@@ -302,9 +306,10 @@
       state.liveSession = !state.liveSession;
       syncLiveButtons();
       if (state.liveSession) {
-        addChatMessage('assistant', 'Live Mode ON! Speak commands continuously. (Install APK from SETTINGS for floating Live Orb over other apps.)', 'LIVE');
+        addChatMessage('assistant', 'Live Mode ON! Speak continuously & interrupt anytime (install APK from SETTINGS for overlay over other apps).', 'LIVE');
         startListening({ autoFollowUp: true });
       } else {
+        stopDirectVoiceEngine();
         updateVoiceHint();
       }
       return;
@@ -339,28 +344,111 @@
     }
   }
 
+  let screenPollTimer = null;
+
+  function showScreenShareCard(modeText, opts = {}) {
+    const card = qs('#screen-share-card');
+    const vidEl = qs('#screen-share-video');
+    const imgEl = qs('#screen-share-img');
+    const statusTxt = qs('#ss-status-txt');
+    const httpsLink = qs('#ss-https-link');
+    if (!card) return;
+    card.classList.remove('hidden');
+    if (statusTxt && modeText) statusTxt.textContent = modeText;
+
+    if (httpsLink) {
+      if (!window.isSecureContext && state.httpsUrl) {
+        httpsLink.href = state.httpsUrl;
+        httpsLink.classList.remove('hidden');
+      } else {
+        httpsLink.classList.add('hidden');
+      }
+    }
+
+    if (opts.stream && vidEl) {
+      vidEl.srcObject = opts.stream;
+      vidEl.classList.remove('hidden');
+      if (imgEl) imgEl.classList.add('hidden');
+    } else if (opts.imageB64 && imgEl) {
+      imgEl.src = opts.imageB64.startsWith('data:') ? opts.imageB64 : `data:image/jpeg;base64,${opts.imageB64}`;
+      imgEl.classList.remove('hidden');
+      if (vidEl) vidEl.classList.add('hidden');
+    }
+  }
+
+  function stopScreenShare(silent = false) {
+    if (screenPollTimer) {
+      clearInterval(screenPollTimer);
+      screenPollTimer = null;
+    }
+    if (state.displayStream) {
+      try {
+        state.displayStream.getTracks().forEach((tr) => tr.stop());
+      } catch (_) {}
+      state.displayStream = null;
+    }
+    state.manualScreenImageB64 = '';
+    state.screenShareOn = false;
+    const vidEl = qs('#screen-share-video');
+    const imgEl = qs('#screen-share-img');
+    if (vidEl) {
+      vidEl.srcObject = null;
+      vidEl.classList.add('hidden');
+    }
+    if (imgEl) {
+      imgEl.src = '';
+      imgEl.classList.add('hidden');
+    }
+    const card = qs('#screen-share-card');
+    if (card) card.classList.add('hidden');
+    syncLiveButtons();
+    if (!silent) updateVoiceHint();
+  }
+
   async function captureBrowserFrameB64() {
+    if (state.manualScreenImageB64) return state.manualScreenImageB64;
     if (!state.displayStream) return '';
     try {
       const track = state.displayStream.getVideoTracks()[0];
       if (!track || track.readyState !== 'live') return '';
-      const vid = document.createElement('video');
-      vid.srcObject = state.displayStream;
-      vid.muted = true;
-      await vid.play();
-      const scale = Math.min(1, 720 / Math.max(vid.videoWidth || 720, vid.videoHeight || 720));
-      const cw = Math.max(160, Math.round((vid.videoWidth || 640) * scale));
-      const ch = Math.max(160, Math.round((vid.videoHeight || 360) * scale));
+      const vid = qs('#screen-share-video') || document.createElement('video');
+      if (vid.srcObject !== state.displayStream) {
+        vid.srcObject = state.displayStream;
+        vid.muted = true;
+      }
+      await vid.play().catch(() => {});
+      // Wait cleanly up to 700ms until real video dimensions decode
+      for (let i = 0; i < 14 && (!vid.videoWidth || !vid.videoHeight); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (!vid.videoWidth || !vid.videoHeight) return '';
+      const scale = Math.min(1, 720 / Math.max(vid.videoWidth, vid.videoHeight));
+      const cw = Math.max(160, Math.round(vid.videoWidth * scale));
+      const ch = Math.max(160, Math.round(vid.videoHeight * scale));
       const c = document.createElement('canvas');
       c.width = cw;
       c.height = ch;
       c.getContext('2d').drawImage(vid, 0, 0, cw, ch);
-      vid.pause();
-      vid.srcObject = null;
-      return c.toDataURL('image/jpeg', 0.68);
+      return c.toDataURL('image/jpeg', 0.72);
     } catch (_) {
       return '';
     }
+  }
+
+  async function captureActiveScreenIfAny() {
+    if (!state.screenShareOn) return '';
+    const localFrame = await captureBrowserFrameB64();
+    if (localFrame) return localFrame;
+    if (!isStandaloneApk() && state.token) {
+      try {
+        const live = await api('/api/screen/live_frame');
+        if (live && live.image_b64) {
+          showScreenShareCard(live.active_app || 'Live Phone Screen', { imageB64: live.image_b64 });
+          return live.image_b64;
+        }
+      } catch (_) {}
+    }
+    return '';
   }
 
   async function triggerScreenShareAndSuggest(question = 'What is on screen and what should I do next?') {
@@ -371,27 +459,21 @@
         state.liveSession = true;
         state.screenShareOn = !state.screenShareOn;
         syncLiveButtons();
-        addChatMessage(
-          'assistant',
-          state.screenShareOn
-            ? 'Screen Share + Live Orb ON! Switch to any app and ask "Aage kya karu?" or tap Screen:ON on the orb for instant suggestions.'
-            : 'Screen Share toggled.',
-          'SCREEN SHARE'
-        );
+        const accHint = state.nativeStatus.accessibility
+          ? 'Screen Share + Live Orb ON! Open CapCut or any app and ask "Aage kya karu?"'
+          : 'Accessibility permission OFF hai — SETTINGS me Accessibility ON karein tab JARVIS screen dekh aur tap kar payega!';
+        addChatMessage('assistant', state.screenShareOn ? accHint : 'Screen Share paused.', 'SCREEN SHARE');
       }
       return;
     }
 
-    // 2. Inside Web Browser -> use real getDisplayMedia Screen Capture if available + analyze!
+    // 2. Inside Web Browser -> try real getDisplayMedia Screen Capture (Secure Context / Desktop Chrome)
     if (!state.displayStream && navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
       try {
         state.displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
         state.screenShareOn = true;
-        state.displayStream.getVideoTracks()[0].addEventListener('ended', () => {
-          state.displayStream = null;
-          state.screenShareOn = false;
-          syncLiveButtons();
-        });
+        showScreenShareCard('Browser Screen Live', { stream: state.displayStream });
+        state.displayStream.getVideoTracks()[0].addEventListener('ended', () => stopScreenShare());
         syncLiveButtons();
       } catch (_) {}
     }
@@ -402,13 +484,27 @@
       const res = await api('/api/screen/analyze', 'POST', {
         question,
         image_b64: b64,
-        active_app: b64 ? 'Shared Display' : 'Paired Android Screen',
+        active_app: b64 ? 'Shared Screen' : 'Remote Device',
       });
+      if (res.image_b64) {
+        state.screenShareOn = true;
+        syncLiveButtons();
+        showScreenShareCard(res.active_app || 'Phone Screen Live', { imageB64: res.image_b64 });
+      } else if (!state.displayStream && !state.manualScreenImageB64) {
+        state.screenShareOn = false;
+        syncLiveButtons();
+        showScreenShareCard(
+          window.isSecureContext
+            ? 'Phone not linked — pick Img 📷 or connect APK/ADB'
+            : 'HTTP blocks Browser Share — tap 🔒 HTTPS or 📷 Img',
+        );
+      }
       const reply = res.suggestion || res.reply || 'Screen checked.';
       addChatMessage('assistant', reply, (res.provider || 'SCREEN').toUpperCase(), res.next_command || '');
       speakText(reply);
     } catch (_) {
-      addChatMessage('assistant', 'Screen Share ready once linked or permission granted.', 'SCREEN');
+      showScreenShareCard('Tap 🔒 HTTPS or 📷 Img to share screen');
+      addChatMessage('assistant', 'Screen Share ready once HTTPS link is opened or 📷 Img / Android APK is linked.', 'SCREEN');
     } finally {
       if (state.coreState === 'THINKING') state.coreState = 'IDLE';
     }
@@ -421,12 +517,269 @@
   qs('#cc-share-btn').addEventListener('click', () => triggerScreenShareAndSuggest());
   qs('#suggest-next-chip').addEventListener('click', () => triggerScreenShareAndSuggest('Analyze my current screen and tell me the best next step!'));
 
-  /* ---------------- 5. Voice Recognition, Barge-In & Neural Audio ---------------- */
+  if (qs('#ss-analyze-btn')) {
+    qs('#ss-analyze-btn').addEventListener('click', () => triggerScreenShareAndSuggest('What should I do next on this screen?'));
+  }
+  if (qs('#ss-stop-btn')) {
+    qs('#ss-stop-btn').addEventListener('click', () => stopScreenShare());
+  }
+  if (qs('#screen-file-input')) {
+    qs('#screen-file-input').addEventListener('change', (ev) => {
+      const file = ev.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        state.manualScreenImageB64 = String(reader.result || '');
+        state.screenShareOn = true;
+        syncLiveButtons();
+        showScreenShareCard(`Image: ${file.name}`, { imageB64: state.manualScreenImageB64 });
+        triggerScreenShareAndSuggest('Analyze this screenshot and tell me the best next step!');
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  /* ---------------- 5. Direct-Audio Voice, Any-Speech Barge-In & Neural Audio ---------------- */
   let ttsDoneCallback = null;
   let activeAudioEl = null;
   let bargeInRec = null;
 
-  const BARGE_IN_RE = /(?:^|\b)(suno\s+jarvis|hey\s+jarvis|ok\s+jarvis|jarvis\s+suno|ruko\s+jarvis|stop\s+jarvis|band\s+karo|ruk\s+jao|bas\s+karo|ruko|jarvis|stop|chup)(?:\b|$)(.*)$/i;
+  // Live Web Audio + MediaRecorder AEC Engine (no slow browser STT; sends direct audio -> Gemini!)
+  const audioEngine = {
+    active: false,
+    stream: null,
+    ctx: null,
+    analyser: null,
+    timer: null,
+    recorder: null,
+    chunks: [],
+    mimeType: 'audio/webm',
+    recording: false,
+    speechActive: false,
+    voiceTicks: 0,
+    bargeTicks: 0,
+    silenceSince: 0,
+    recordStartAt: 0,
+  };
+
+  function canUseDirectAudio() {
+    return Boolean(
+      !isNativeApk() &&
+      !isStandaloneApk() &&
+      state.token &&
+      window.isSecureContext &&
+      navigator.mediaDevices &&
+      navigator.mediaDevices.getUserMedia &&
+      typeof MediaRecorder !== 'undefined' &&
+      (window.AudioContext || window.webkitAudioContext)
+    );
+  }
+
+  function pickRecorderMime() {
+    const cands = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+    for (const m of cands) {
+      try {
+        if (MediaRecorder.isTypeSupported(m)) return m;
+      } catch (_) {}
+    }
+    return 'audio/webm';
+  }
+
+  function stopDirectVoiceEngine() {
+    audioEngine.active = false;
+    state.recognizing = false;
+    state.micLevel = 0;
+    qs('#mic-btn').classList.remove('listening');
+    if (audioEngine.timer) {
+      clearInterval(audioEngine.timer);
+      audioEngine.timer = null;
+    }
+    if (audioEngine.recorder && audioEngine.recording) {
+      try { audioEngine.recorder.stop(); } catch (_) {}
+    }
+    audioEngine.recording = false;
+    audioEngine.speechActive = false;
+    if (audioEngine.stream) {
+      try { audioEngine.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      audioEngine.stream = null;
+    }
+    if (audioEngine.ctx) {
+      try { audioEngine.ctx.close(); } catch (_) {}
+      audioEngine.ctx = null;
+    }
+    audioEngine.analyser = null;
+  }
+
+  function beginDirectUtterance(forceSpeechStarted = false) {
+    if (!audioEngine.stream || audioEngine.recording) return;
+    audioEngine.chunks = [];
+    audioEngine.mimeType = pickRecorderMime();
+    const rec = new MediaRecorder(audioEngine.stream, { mimeType: audioEngine.mimeType });
+    audioEngine.recorder = rec;
+    audioEngine.recording = true;
+    audioEngine.speechActive = forceSpeechStarted;
+    audioEngine.silenceSince = 0;
+    audioEngine.recordStartAt = performance.now();
+    state.recognizing = true;
+    state.coreState = 'LISTENING';
+    qs('#mic-btn').classList.add('listening');
+    qs('#voice-status').textContent = 'Direct Voice Active • Speak anything (interrupt anytime)…';
+
+    rec.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) audioEngine.chunks.push(ev.data);
+    };
+    rec.onstop = () => {
+      const hadSpeech = audioEngine.speechActive;
+      const blobChunks = audioEngine.chunks.slice();
+      audioEngine.recording = false;
+      audioEngine.speechActive = false;
+      state.recognizing = false;
+      qs('#mic-btn').classList.remove('listening');
+      if (!hadSpeech || !blobChunks.length) {
+        if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
+        return;
+      }
+      const blob = new Blob(blobChunks, { type: audioEngine.mimeType });
+      if (blob.size < 1200) {
+        if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
+        return;
+      }
+      sendDirectVoiceBlob(blob, audioEngine.mimeType.split(';')[0]);
+    };
+    rec.start(120);
+  }
+
+  function finishDirectUtterance(cancelIfNoSpeech = false) {
+    if (!audioEngine.recorder || !audioEngine.recording) return;
+    if (cancelIfNoSpeech) audioEngine.speechActive = false;
+    try { audioEngine.recorder.stop(); } catch (_) {}
+  }
+
+  async function sendDirectVoiceBlob(blob, mimeType) {
+    state.coreState = 'THINKING';
+    qs('#voice-status').textContent = 'Sending voice directly to Gemini AI…';
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const rd = new FileReader();
+        rd.onload = () => resolve(String(rd.result || ''));
+        rd.onerror = reject;
+        rd.readAsDataURL(blob);
+      });
+      const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+      const scrImg = await captureActiveScreenIfAny();
+      const res = await api('/api/voice_chat', 'POST', {
+        audio_b64: b64,
+        mime_type: mimeType || 'audio/webm',
+        screen_image_b64: scrImg,
+        active_app: scrImg ? 'Screen Share' : '',
+      });
+      if (res.transcript) addChatMessage('user', res.transcript);
+      if (typeof res.combat_core === 'boolean') applyThemeState(res.combat_core);
+      if (Array.isArray(res.pending_actions)) {
+        state.pendingActions = res.pending_actions;
+        renderConfirmTray();
+      }
+      if (res.reply) {
+        const metaTag = res.provider ? `${res.provider.toUpperCase()} DIRECT` : 'JARVIS';
+        addChatMessage('assistant', res.reply, metaTag, res.next_command || '');
+        speakText(res.reply, () => {
+          if (audioEngine.active && !audioEngine.recording && (state.liveSession || state.handsFree)) {
+            state.coreState = 'LISTENING';
+            qs('#voice-status').textContent = 'Listening • Speak anytime to continue or interrupt';
+          }
+        });
+      }
+    } catch (_) {
+      addChatMessage('assistant', 'Voice check needed — ensure connection or API key.', 'VOICE');
+      if (state.coreState === 'THINKING') state.coreState = 'IDLE';
+    }
+  }
+
+  async function startDirectVoiceEngine(startRecImmediately = true) {
+    if (audioEngine.active) {
+      if (startRecImmediately && !audioEngine.recording) beginDirectUtterance(true);
+      return true;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      src.connect(analyser);
+
+      audioEngine.stream = stream;
+      audioEngine.ctx = ctx;
+      audioEngine.analyser = analyser;
+      audioEngine.active = true;
+      audioEngine.voiceTicks = 0;
+      audioEngine.bargeTicks = 0;
+
+      const timeBuf = new Float32Array(analyser.fftSize);
+      audioEngine.timer = setInterval(() => {
+        if (!audioEngine.active || !audioEngine.analyser) return;
+        audioEngine.analyser.getFloatTimeDomainData(timeBuf);
+        let sum = 0;
+        for (let i = 0; i < timeBuf.length; i++) sum += timeBuf[i] * timeBuf[i];
+        const rms = Math.sqrt(sum / timeBuf.length);
+        state.micLevel = Math.min(1.0, rms * 5.2);
+
+        const now = performance.now();
+        // Barge-In: If JARVIS is speaking or thinking and user speaks ANYTHING -> stop JARVIS & capture their voice!
+        if (state.coreState === 'SPEAKING' || state.coreState === 'THINKING') {
+          if (rms >= 0.042) {
+            audioEngine.bargeTicks += 1;
+            if (audioEngine.bargeTicks >= 2) {
+              audioEngine.bargeTicks = 0;
+              stopSpeaking();
+              beginDirectUtterance(true);
+            }
+          } else {
+            audioEngine.bargeTicks = 0;
+          }
+          return;
+        }
+
+        if (!audioEngine.recording && (state.liveSession || state.handsFree)) {
+          if (rms >= 0.032) {
+            audioEngine.voiceTicks += 1;
+            if (audioEngine.voiceTicks >= 2) {
+              audioEngine.voiceTicks = 0;
+              beginDirectUtterance(true);
+            }
+          } else {
+            audioEngine.voiceTicks = 0;
+          }
+          return;
+        }
+
+        if (audioEngine.recording) {
+          if (rms >= 0.024) {
+            audioEngine.speechActive = true;
+            audioEngine.silenceSince = 0;
+          } else if (audioEngine.speechActive) {
+            if (!audioEngine.silenceSince) audioEngine.silenceSince = now;
+            else if (now - audioEngine.silenceSince >= 680) {
+              finishDirectUtterance(false);
+            }
+          } else if (now - audioEngine.recordStartAt >= 5500) {
+            finishDirectUtterance(true);
+          }
+          if (now - audioEngine.recordStartAt >= 12000) {
+            finishDirectUtterance(false);
+          }
+        }
+      }, 48);
+
+      if (startRecImmediately) beginDirectUtterance(false);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
 
   function stopBargeInMonitor() {
     if (bargeInRec) {
@@ -477,7 +830,8 @@
 
   function startBargeInMonitor() {
     stopBargeInMonitor();
-    if (isNativeApk()) return;
+    // If Web Audio AEC direct mic engine is active, it handles instant RMS barge-in automatically
+    if (audioEngine.active || isNativeApk()) return;
     if (!(state.liveSession || state.handsFree)) return;
     const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Rec) return;
@@ -488,13 +842,20 @@
       rec.interimResults = true;
       rec.maxAlternatives = 1;
       bargeInRec = rec;
+      let interruptedOnce = false;
       rec.onresult = (ev) => {
-        if (state.coreState !== 'SPEAKING') return;
+        if (state.coreState !== 'SPEAKING' && !interruptedOnce) return;
         for (let i = ev.resultIndex; i < ev.results.length; i++) {
           const phrase = (ev.results[i][0]?.transcript || '').trim();
-          const m = phrase.match(BARGE_IN_RE);
-          if (m) {
-            handleBargeInInterrupt(m[2] || '');
+          if (phrase.length < 2) continue;
+          if (!interruptedOnce) {
+            interruptedOnce = true;
+            stopSpeaking();
+            qs('#voice-status').textContent = `Hearing: ${phrase}`;
+          }
+          if (ev.results[i].isFinal) {
+            stopBargeInMonitor();
+            handleBargeInInterrupt(phrase);
             return;
           }
         }
@@ -655,9 +1016,14 @@
       : 'No speech caught — tap Mic or LIVE to speak';
   };
 
-  function startListening(opts = {}) {
+  async function startListening(opts = {}) {
     if (state.recognizing) return;
     if (isNativeApk()) {
+      if (state.nativeStatus.bubble_running) {
+        // Floating Live Orb owns the Android SpeechRecognizer cleanly so double mics don't collide!
+        qs('#voice-status').textContent = 'LIVE Orb active over screen — speak anytime';
+        return;
+      }
       state.recognizing = true;
       state.autoFollowUpArmed = Boolean(opts.autoFollowUp || state.liveSession);
       state.coreState = 'LISTENING';
@@ -669,9 +1035,20 @@
       return;
     }
 
+    if (canUseDirectAudio()) {
+      const started = await startDirectVoiceEngine(!opts.passiveOnly);
+      if (started) return;
+    }
+
     const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Rec) {
-      addChatMessage('assistant', 'Speech recognition works inside Chrome / Android Companion APK.', 'VOICE');
+      addChatMessage(
+        'assistant',
+        !window.isSecureContext && state.httpsUrl
+          ? `Direct Voice mic needs HTTPS — open ${state.httpsUrl} or tap 🎙 in Chrome.`
+          : 'Speech recognition works inside Chrome / Android Companion APK.',
+        'VOICE'
+      );
       return;
     }
     const rec = new Rec();
@@ -848,7 +1225,12 @@
     }
 
     try {
-      const res = await api('/api/chat', 'POST', { text });
+      const screenImg = await captureActiveScreenIfAny();
+      const res = await api('/api/chat', 'POST', {
+        text,
+        screen_image_b64: screenImg,
+        active_app: screenImg ? 'Screen Share' : '',
+      });
       if (typeof res.combat_core === 'boolean') applyThemeState(res.combat_core);
       if (Array.isArray(res.pending_actions)) {
         state.pendingActions = res.pending_actions;
@@ -1101,9 +1483,11 @@
 
   /* ---------------- 8. WebSocket & Bootstrap ---------------- */
   function connectWebSocket() {
-    if (!state.wsPort || !state.token) return;
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${proto}://${location.hostname}:${state.wsPort}/ws/client?token=${encodeURIComponent(state.token)}`);
+    const useTls = location.protocol === 'https:';
+    const targetPort = useTls ? (state.wssPort || state.wsPort) : state.wsPort;
+    if (!targetPort || !state.token) return;
+    const proto = useTls ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.hostname}:${targetPort}/ws/client?token=${encodeURIComponent(state.token)}`);
     state.ws = ws;
     ws.onmessage = (ev) => {
       try {
@@ -1132,6 +1516,8 @@
       const data = await api('/api/bootstrap');
       qs('#pair-overlay').classList.add('hidden');
       state.wsPort = data.ws_port;
+      state.wssPort = data.wss_port || 0;
+      state.httpsUrl = data.https_url || '';
 
       const keyBox = qs('#device-key-box');
       if (keyBox) keyBox.classList.toggle('hidden', !standalone);
@@ -1181,6 +1567,10 @@
   });
 
   qs('#mic-btn').addEventListener('click', () => {
+    if (audioEngine.recording) {
+      finishDirectUtterance(false);
+      return;
+    }
     if (state.coreState === 'SPEAKING' || state.coreState === 'THINKING') {
       stopSpeaking();
       startListening({ autoFollowUp: state.handsFree || state.liveSession });

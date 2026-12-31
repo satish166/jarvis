@@ -579,6 +579,13 @@ object JarvisLocalEngine {
         }
 
         // Live CapCut timeline/editor voice commands (work seamlessly over CapCut via Floating Live Bubble!)
+        if (listOf("first video", "pehla video", "pahla video", "top video", "video select", "clip select", "select clip", "select video", "add clip", "add video", "video add", "clip add").any { cleaned.contains(it) }) {
+            val p = makePlan(
+                "capcut_pick_media", "CapCut", "com.lemon.lvoverseas", "Pick Video Clip", "Select top video & tap Add", "Add", "", false,
+                listOf(step("tap_first_media", emptyMap()), step("wait_ms", mapOf("ms" to 450)), step("find_click_optional", mapOf("queries" to listOf("Add (1)", "Add", "Next"), "partial" to true))),
+            )
+            return JSONObject().apply { put("reply", "Selecting top video clip."); put("plan", p); put("execute_now", true) }
+        }
         if ((cleaned.contains("split") || cleaned.contains("cut clip")) && (cleaned.contains("capcut") || cleaned.contains("clip") || cleaned.contains("video") || cleaned == "split")) {
             val p = makePlan("capcut_split", "CapCut", "com.lemon.lvoverseas", "CapCut Split", "Tap Split in CapCut", "Split", "", false, listOf(step("find_click", mapOf("queries" to listOf("Split"), "partial" to true))))
             return JSONObject().apply { put("reply", "Tapping Split in CapCut."); put("plan", p); put("execute_now", true) }
@@ -595,9 +602,33 @@ object JarvisLocalEngine {
             val p = makePlan("capcut_adjust", "CapCut", "com.lemon.lvoverseas", "CapCut Adjust", "Tap Adjust", "Adjust", "", false, listOf(step("find_click", mapOf("queries" to listOf("Adjust"), "partial" to true))))
             return JSONObject().apply { put("reply", "Opening Adjust color tools."); put("plan", p); put("execute_now", true) }
         }
-        if (cleaned.contains("music lagao") || cleaned.contains("add audio") || cleaned == "audio" || cleaned == "music") {
+        if (cleaned.contains("music lagao") || cleaned.contains("add audio") || cleaned.contains("audio add") || cleaned == "audio" || cleaned == "music") {
             val p = makePlan("capcut_audio", "CapCut", "com.lemon.lvoverseas", "CapCut Audio", "Tap Audio", "Audio", "", false, listOf(step("find_click", mapOf("queries" to listOf("Audio", "Sounds"), "partial" to true))))
             return JSONObject().apply { put("reply", "Opening Audio tools."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("text add") || cleaned.contains("add text") || cleaned.contains("text lagao") || cleaned == "text") {
+            val p = makePlan("capcut_text", "CapCut", "com.lemon.lvoverseas", "CapCut Text", "Tap Text", "Text", "", false, listOf(step("find_click", mapOf("queries" to listOf("Text"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Opening Text tool."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("effect lagao") || cleaned.contains("add effect") || cleaned == "effect" || cleaned == "effects") {
+            val p = makePlan("capcut_effects", "CapCut", "com.lemon.lvoverseas", "CapCut Effects", "Tap Effects", "Effects", "", false, listOf(step("find_click", mapOf("queries" to listOf("Effects"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Opening Effects."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("speed badhao") || cleaned.contains("slow motion") || cleaned.contains("slow mo") || cleaned == "speed") {
+            val p = makePlan("capcut_speed", "CapCut", "com.lemon.lvoverseas", "CapCut Speed", "Tap Speed", "Speed", "", false, listOf(step("find_click", mapOf("queries" to listOf("Speed"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Opening Speed controls."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("overlay lagao") || cleaned.contains("add overlay") || cleaned == "overlay") {
+            val p = makePlan("capcut_overlay", "CapCut", "com.lemon.lvoverseas", "CapCut Overlay", "Tap Overlay", "Overlay", "", false, listOf(step("find_click", mapOf("queries" to listOf("Overlay"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Opening Overlay."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("aspect ratio") || cleaned.contains("ratio 9") || cleaned == "ratio") {
+            val p = makePlan("capcut_ratio", "CapCut", "com.lemon.lvoverseas", "CapCut Ratio", "Tap Aspect ratio", "Aspect ratio", "", false, listOf(step("find_click", mapOf("queries" to listOf("Aspect ratio", "Ratio"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Opening Aspect Ratio."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("trim karo") || cleaned.contains("crop karo") || cleaned.contains("trim clip") || cleaned.contains("crop clip")) {
+            val p = makePlan("capcut_edit", "CapCut", "com.lemon.lvoverseas", "CapCut Edit", "Tap Edit", "Edit", "", false, listOf(step("find_click", mapOf("queries" to listOf("Edit"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Opening Edit/Crop tools."); put("plan", p); put("execute_now", true) }
         }
         if (cleaned.contains("export video") || cleaned.contains("video export") || cleaned.contains("capcut export") || cleaned == "export") {
             val p = makePlan("capcut_export", "CapCut", "com.lemon.lvoverseas", "CapCut Export", "Tap Export", "Export", "", false, listOf(step("find_click", mapOf("queries" to listOf("Export"), "partial" to true))))
@@ -1428,11 +1459,22 @@ object JarvisLocalEngine {
                     return universalRes.toString()
                 }
 
-                // Open-ended fallback: if Accessibility + Gemini key exist and prompt is an explicit phone UI command (not casual conversation), try multi-step Vision agent
+                // Open-ended fallback: if Accessibility is ON and (Device Gemini key OR PC Server Bridge) exists,
+                // handle UI commands inside ANY open app (especially CapCut / Instagram / WhatsApp!)
+                val hostSrv = prefs.getString("server_host", "")?.trim().orEmpty()
+                val tokSrv = prefs.getString("token", "")?.trim().orEmpty()
+                val hasVisionBackend = hasGemKey || (hostSrv.isNotEmpty() && tokSrv.isNotEmpty())
+                val accSvc = JarvisAccessibilityService.instance
+                val activePkg = accSvc?.getActivePackageName()?.lowercase(Locale.ROOT).orEmpty()
+                val inThirdPartyApp = activePkg.isNotEmpty() && !activePkg.contains("com.jarvis.mobile")
                 val isQuestionOrCasual = lower.endsWith("?") || Regex(
                     "\\b(?:kaise|kaisa|kaisi|kyu|kyon|what|how|why|who|when|where|batao|samjhao|explain|matlab)\\b",
                 ).containsMatchIn(lower)
-                if (!isQuestionOrCasual && JarvisAccessibilityService.instance != null && hasGemKey && Regex("\\b(?:karo|krdo|click|tap|edit|open|send|post|search|play|lagao|banao|dikhao|chala)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
+                val looksUiCommand = inThirdPartyApp || Regex(
+                    "\\b(?:karo|krdo|click|tap|edit|open|send|post|search|play|lagao|banao|dikhao|chala|add|select|crop|trim|cut|split|export)\\b",
+                    RegexOption.IGNORE_CASE,
+                ).containsMatchIn(text)
+                if (!isQuestionOrCasual && accSvc != null && hasVisionBackend && looksUiCommand) {
                     val goalMsg = runLiveGoalAgent(context, text) {}
                     return JSONObject().apply {
                         put("provider", "local-agent")

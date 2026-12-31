@@ -98,7 +98,33 @@ object JarvisBridgeClient {
 
     private fun handleIncoming(ws: WebSocket, raw: String) {
         val msg = runCatching { JSONObject(raw) }.getOrNull() ?: return
-        if (msg.optString("type") != "execute_plan") return
+        val msgType = msg.optString("type")
+        if (msgType == "capture_screen") {
+            val actionId = msg.optString("action_id")
+            val acc = JarvisAccessibilityService.instance
+            val nodes = acc?.dumpInteractiveNodes() ?: JSONArray()
+            val activePkg = acc?.getActivePackageName().orEmpty()
+            var imgB64: String? = null
+            if (acc != null) {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                acc.captureScreenBase64 { b64 ->
+                    imgB64 = b64
+                    latch.countDown()
+                }
+                runCatching { latch.await(2600L, TimeUnit.MILLISECONDS) }
+            }
+            val resp = JSONObject().apply {
+                put("type", "capture_screen_result")
+                put("action_id", actionId)
+                put("ok", acc != null)
+                put("image_b64", imgB64 ?: "")
+                put("active_app", activePkg)
+                put("nodes", nodes)
+            }
+            ws.send(resp.toString())
+            return
+        }
+        if (msgType != "execute_plan") return
 
         val actionId = msg.optString("action_id")
         val plan = msg.optJSONObject("plan") ?: return

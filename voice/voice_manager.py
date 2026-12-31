@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import re
 import threading
@@ -96,6 +97,8 @@ class VoiceManager(QObject):
     input_level_changed = Signal(float)
     output_level_changed = Signal(float)
     transcript_ready = Signal(str, str)
+    audio_captured = Signal(bytes, int)
+    barge_in_detected = Signal()
     speech_finished = Signal()
     status_message = Signal(str)
     error_occurred = Signal(str)
@@ -122,6 +125,7 @@ class VoiceManager(QObject):
 
         self._muted = False
         self._voice_session_active = False
+        self._direct_audio_mode = False
         self._listening = False
         self._transcribing = False
         self._speaking = False
@@ -129,6 +133,12 @@ class VoiceManager(QObject):
         # Audio capture state (16 kHz mono int16)
         self._audio_source: QAudioSource | None = None
         self._capture_io: QIODevice | None = None
+        self._barge_source: QAudioSource | None = None
+        self._barge_io: QIODevice | None = None
+        self._barge_channels = 1
+        self._barge_pre_roll: deque[bytes] = deque(maxlen=10)
+        self._barge_voice_frames = 0
+        self._current_output_rms = 0.0
         self._pre_roll: deque[bytes] = deque(maxlen=12)
         self._speech_chunks: list[bytes] = []
         self._speech_active = False
@@ -232,6 +242,19 @@ class VoiceManager(QObject):
         """Enable or disable continuous multi-turn voice listening."""
         self._voice_session_active = bool(active) and not self._muted
 
+    def set_direct_audio_mode(self, enabled: bool) -> None:
+        """Send captured PCM directly to multimodal LLM when True; else use local STT."""
+        self._direct_audio_mode = bool(enabled)
+
+    def finish_direct_audio(self) -> None:
+        """Clear busy/transcribing state after external direct-audio inference finishes."""
+        if self._transcribing:
+            self._transcribing = False
+            self.transcribing_changed.emit(False)
+
+    def is_barge_in_monitoring(self) -> bool:
+        return self._barge_source is not None
+
     def resume_continuous_listening(self, delay_ms: int = 260) -> None:
         """Re-arm mic automatically when a continuous voice session turn completes."""
         if (
@@ -314,6 +337,7 @@ class VoiceManager(QObject):
         self._silence_started_at = None
         self._utterance_started_at = time.monotonic()
 
+        self._stop_barge_in_monitor()
         self._audio_source = QAudioSource(device, fmt, self)
         self._capture_io = self._audio_source.start()
         if self._capture_io is None:
@@ -326,6 +350,95 @@ class VoiceManager(QObject):
         self._listening = True
         self.listening_changed.emit(True)
         self.status_message.emit(f"Listening on {device.description()}")
+        return True
+
+    def _start_barge_in_monitor(self) -> None:
+        """Listen quietly for ANY human voice interruption while JARVIS is speaking."""
+        if (
+            self._barge_source is not None
+            or self._muted
+            or self._listening
+            or not (self._voice_session_active or self._settings.continuous_voice)
+            or not self.has_real_microphone()
+            or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+        ):
+            return
+        device = self._resolve_input_device()
+        if device is None or device.isNull():
+            return
+        fmt = QAudioFormat()
+        fmt.setSampleRate(16000)
+        fmt.setChannelCount(1)
+        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        if not device.isFormatSupported(fmt):
+            fmt = device.preferredFormat()
+            fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        self._barge_channels = max(1, fmt.channelCount())
+        self._barge_pre_roll.clear()
+        self._barge_voice_frames = 0
+        self._barge_source = QAudioSource(device, fmt, self)
+        self._barge_io = self._barge_source.start()
+        if self._barge_io is None:
+            self._barge_source.deleteLater()
+            self._barge_source = None
+            return
+        self._barge_io.readyRead.connect(self._on_barge_ready_read)
+
+    def _stop_barge_in_monitor(self) -> None:
+        if self._barge_source is not None:
+            self._barge_source.stop()
+            self._barge_source.deleteLater()
+            self._barge_source = None
+        self._barge_io = None
+        self._barge_voice_frames = 0
+
+    def _on_barge_ready_read(self) -> None:
+        if self._barge_io is None or not self._speaking:
+            return
+        raw = bytes(self._barge_io.readAll().data())
+        if len(raw) < 2:
+            return
+        if self._barge_channels > 1:
+            samples = np.frombuffer(raw[: len(raw) - (len(raw) % 2)], dtype=np.int16)
+            trim = len(samples) - (len(samples) % self._barge_channels)
+            raw = samples[:trim].reshape(-1, self._barge_channels)[:, 0].astype(np.int16).tobytes()
+        self.feed_barge_in_pcm16(raw)
+
+    def feed_barge_in_pcm16(self, pcm_bytes: bytes) -> bool:
+        """Process mono 16 kHz PCM during TTS playback; interrupt on ANY human speech."""
+        if not self._speaking or self._muted or len(pcm_bytes) < 2:
+            return False
+        samples = np.frombuffer(pcm_bytes[: len(pcm_bytes) - (len(pcm_bytes) % 2)], dtype=np.int16)
+        if not len(samples):
+            return False
+        norm = samples.astype(np.float32) / 32768.0
+        rms = float(np.sqrt(np.mean(norm * norm)))
+        self._barge_pre_roll.append(pcm_bytes)
+
+        # Dynamic echo-guard floor so speaker bleed alone doesn't trigger self-interruption
+        thresh = max(0.062, self._current_output_rms * 0.58) if self._current_output_rms >= 0.025 else 0.036
+        if rms >= thresh:
+            self._barge_voice_frames += 1
+        else:
+            self._barge_voice_frames = 0
+
+        if self._barge_voice_frames < 2:
+            return False
+
+        saved_pre_roll = list(self._barge_pre_roll)
+        self._barge_pre_roll.clear()
+        self._barge_voice_frames = 0
+        self.interrupt_speech()
+        self._voice_session_active = True
+        self.barge_in_detected.emit()
+        self.status_message.emit("Interrupted by your voice — Listening")
+        if self.has_real_microphone() and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            if self.start_listening() and saved_pre_roll:
+                self._speech_chunks = list(saved_pre_roll)
+                self._pre_roll.clear()
+                self._speech_active = True
+                self._silence_started_at = None
+                self._utterance_started_at = time.monotonic()
         return True
 
     def stop_listening(self) -> None:
@@ -400,6 +513,11 @@ class VoiceManager(QObject):
         pcm = b"".join(self._speech_chunks)
         rate = getattr(self, "_capture_sample_rate", 16000)
         self.stop_listening()
+        if self._direct_audio_mode and pcm:
+            self._transcribing = True
+            self.transcribing_changed.emit(True)
+            self.audio_captured.emit(pcm, rate)
+            return
         self._run_stt(pcm, rate)
 
     def _run_stt(self, pcm_bytes: bytes, sample_rate: int) -> None:
@@ -457,6 +575,7 @@ class VoiceManager(QObject):
         if not self._speaking:
             self._speaking = True
             self.speaking_changed.emit(True)
+            self._start_barge_in_monitor()
 
         self._tts_queue.put(
             _TTSJob(
@@ -469,9 +588,11 @@ class VoiceManager(QObject):
 
     def interrupt_speech(self) -> None:
         """Immediately halt active speech synthesis and audio playback."""
+        self._stop_barge_in_monitor()
         self._speech_gen_id += 1
         self._stop_event.set()
         self._synth_active_jobs = 0
+        self._current_output_rms = 0.0
         self._pending_playback.clear()
 
         while not self._tts_queue.empty():
@@ -576,6 +697,7 @@ class VoiceManager(QObject):
                     samples = np.frombuffer(to_write[: written - (written % 2)], dtype=np.int16)
                     if len(samples):
                         rms = float(np.sqrt(np.mean((samples.astype(np.float32) / 32768.0) ** 2)))
+                        self._current_output_rms = rms
                         self.output_level_changed.emit(min(1.0, rms * 4.5))
 
         if not self._pending_playback and self._synth_active_jobs <= 0:
@@ -586,6 +708,8 @@ class VoiceManager(QObject):
             )
             if sink_idle:
                 self._playback_pump.stop()
+                self._stop_barge_in_monitor()
+                self._current_output_rms = 0.0
                 self.output_level_changed.emit(0.0)
                 if self._speaking:
                     self._speaking = False
@@ -609,6 +733,7 @@ class VoiceManager(QObject):
     def shutdown(self) -> None:
         """Cleanly terminate capture, playback, and background threads."""
         self._voice_session_active = False
+        self._stop_barge_in_monitor()
         self.stop_listening()
         self.interrupt_speech()
         self._tts_thread_stop = True
