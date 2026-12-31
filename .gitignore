@@ -15,6 +15,7 @@ data/config.json
 data/custom_commands.json
 data/mobile_pairing.json
 data/portal_token.json
+data/certs/
 Launch_JARVIS.bat
 
 # Android companion build outputs
