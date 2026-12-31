@@ -553,14 +553,29 @@ def test_hinglish_live_voice_continuity_app_open_typing_and_no_apps_tab():
     assert r_left.handled and r_left.plan is not None
     assert r_left.plan.steps[0].params["direction"] == "left"
 
-    # Verify APPS tab removed & prominent Gemini-Live dock + Screen Share + Multi-Clip attributes
+    # WhatsApp live chat opening in front of user (non-confirming)
+    wa_chat = parse_mobile_command("WhatsApp par Rahul ki chat kholo")
+    assert wa_chat.handled and wa_chat.plan is not None
+    assert wa_chat.plan.action_type == "whatsapp_open_chat"
+    assert wa_chat.plan.target == "Rahul"
+    assert wa_chat.plan.requires_confirmation is False
+    assert any("Ask Meta AI or Search" in (s.params.get("queries") or []) for s in wa_chat.plan.steps)
+
+    wa_chat2 = parse_mobile_command("Open Mom's chat on WhatsApp")
+    assert wa_chat2.handled and wa_chat2.plan is not None
+    assert wa_chat2.plan.action_type == "whatsapp_open_chat"
+    assert wa_chat2.plan.target == "Mom"
+
+    # Verify APPS tab removed & prominent Gemini-Live dock + Screen Share + Single-then-Plus Studio controls
     html = (Path(__file__).resolve().parent.parent / "mobile" / "webapp" / "index.html").read_text(encoding="utf-8")
     assert 'id="tab-apps"' not in html
     assert 'data-tab="apps"' not in html
     assert 'id="live-dock-btn"' in html
     assert 'id="bubble-btn"' in html
     assert 'id="screen-share-btn"' in html
-    assert 'id="target-video-input" type="file" accept="video/*" multiple' in html
+    assert 'id="target-video-input" type="file" accept="video/*" class="hidden-file"' in html
+    assert 'id="target-add-input" type="file" accept="video/*" class="hidden-file"' in html
+    assert 'id="queued-clips-list"' in html
 
 
 def test_multi_clip_ranking_crop_export_and_screen_share_analyze(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -666,6 +681,24 @@ def test_multi_clip_ranking_crop_export_and_screen_share_analyze(tmp_path: Path,
             token=server.credentials.token,
         )
         assert c_ag1 == 200 and ag1["op"] == "tap_label" and ag1["target"] == "New project"
+
+        # CapCut splash screen must wait instead of exiting prematurely
+        c_spl, ag_spl = _http_json(
+            f"{base_url}/api/agent/next_step",
+            method="POST",
+            body={"goal": "CapCut open karke samne edit karo", "step_index": 0, "active_app": "com.lemon.lvoverseas", "nodes": []},
+            token=server.credentials.token,
+        )
+        assert c_spl == 200 and ag_spl["op"] == "wait_ms" and ag_spl["ms"] >= 1000
+
+        # CapCut landing on Templates tab must switch to Edit tab cleanly
+        c_tab, ag_tab = _http_json(
+            f"{base_url}/api/agent/next_step",
+            method="POST",
+            body={"goal": "CapCut open karke samne edit karo", "step_index": 1, "active_app": "com.lemon.lvoverseas", "nodes": [{"label": "Templates"}, {"label": "Edit"}, {"label": "AI"}]},
+            token=server.credentials.token,
+        )
+        assert c_tab == 200 and ag_tab["op"] == "tap_label" and ag_tab["target"] == "Edit"
     finally:
         server.stop()
 
@@ -805,3 +838,22 @@ def test_mobile_direct_voice_chat_tls_https_and_remote_screen_capture(tmp_path: 
         assert code2 == 200 and v_cmd["transcript"] == "CapCut open karo" and "Capcut" in v_cmd["reply"] or "CapCut" in v_cmd["reply"]
     finally:
         server.stop()
+
+    # Verify new Android native Direct-Audio AEC & MediaProjection Screen Share services and CapCut goal tool
+    android_root = Path(__file__).resolve().parent.parent / "mobile" / "android_companion" / "app" / "src" / "main"
+    assert (android_root / "java" / "com" / "jarvis" / "mobile" / "JarvisAudioVoiceEngine.kt").is_file()
+    assert (android_root / "java" / "com" / "jarvis" / "mobile" / "JarvisScreenProjectionService.kt").is_file()
+    manifest_txt = (android_root / "AndroidManifest.xml").read_text(encoding="utf-8")
+    assert "FOREGROUND_SERVICE_MEDIA_PROJECTION" in manifest_txt
+    assert "JarvisScreenProjectionService" in manifest_txt
+
+    from mobile.phone_actions import MobileActionPlan, build_mobile_tools
+    sink: list[MobileActionPlan] = []
+    tools = {t.name: t for t in build_mobile_tools(sink)}
+    assert "phone_run_goal_tool" in tools
+    tools["phone_run_goal_tool"].invoke({"goal": "CapCut me text add karo"})
+    assert sink and sink[0].action_type == "run_goal"
+
+    from automation.system_control import capture_screen_jpeg_b64
+    res_b64 = capture_screen_jpeg_b64(max_edge=480)
+    assert isinstance(res_b64, str)

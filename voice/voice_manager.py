@@ -171,8 +171,14 @@ class VoiceManager(QObject):
         self._tts_thread.start()
 
         # Quietly pre-warm neural TTS in background so first spoken reply has zero cold-start delay
-        if hasattr(self._tts, "warm_up"):
-            threading.Thread(target=self._tts.warm_up, name="JarvisTTSWarmup", daemon=True).start()
+        self._tts_warmup_thread: threading.Thread | None = None
+        if hasattr(self._tts, "warm_up") and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            self._tts_warmup_thread = threading.Thread(
+                target=self._tts.warm_up,
+                name="JarvisTTSWarmup",
+                daemon=True,
+            )
+            self._tts_warmup_thread.start()
 
     # --- Device Discovery ---
 
@@ -743,3 +749,5 @@ class VoiceManager(QObject):
             self._stt_thread.wait(1500)
         if self._tts_thread.is_alive():
             self._tts_thread.join(timeout=1.5)
+        if self._tts_warmup_thread is not None and self._tts_warmup_thread.is_alive():
+            self._tts_warmup_thread.join(timeout=5.0)

@@ -115,6 +115,75 @@ def take_screenshot() -> tuple[bool, str, Path | None]:
     return False, "Screenshot capture is restricted or unavailable on this session.", None
 
 
+def capture_screen_jpeg_b64(max_edge: int = 960) -> str:
+    """Capture current desktop screen frame resized to compact base64 JPEG (no temp files left)."""
+    import base64
+    import tempfile
+
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return ""
+
+    # 1. Try Qt QScreen in-memory (fast on X11/Windows/Wayland when permitted)
+    try:
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtGui import QGuiApplication
+
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            pix = screen.grabWindow(0)
+            if not pix.isNull():
+                qbuf = QBuffer()
+                qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+                if pix.save(qbuf, "PNG"):
+                    arr = np.frombuffer(bytes(qbuf.data()), dtype=np.uint8)
+                    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if img is not None:
+                        h, w = img.shape[:2]
+                        scale = min(1.0, float(max_edge) / float(max(h, w, 1)))
+                        if scale < 0.99:
+                            img = cv2.resize(img, (max(160, int(w * scale)), max(160, int(h * scale))), interpolation=cv2.INTER_AREA)
+                        ok_e, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+                        if ok_e:
+                            return base64.b64encode(enc.tobytes()).decode("ascii")
+    except Exception:
+        pass
+
+    # 2. GNOME Shell D-Bus fallback on Ubuntu Wayland
+    if not IS_WINDOWS:
+        gdbus = shutil.which("gdbus")
+        if gdbus:
+            tmp_path = Path(tempfile.gettempdir()) / f"jarvis_live_scr_{os.getpid()}.png"
+            try:
+                res = subprocess.run(
+                    [
+                        gdbus, "call", "--session",
+                        "--dest", "org.gnome.Shell.Screenshot",
+                        "--object-path", "/org/gnome/Shell/Screenshot",
+                        "--method", "org.gnome.Shell.Screenshot.Screenshot",
+                        "false", "false", str(tmp_path),
+                    ],
+                    capture_output=True, text=True, timeout=4.0, check=False,
+                )
+                if res.returncode == 0 and tmp_path.is_file():
+                    img = cv2.imread(str(tmp_path))
+                    if img is not None:
+                        h, w = img.shape[:2]
+                        scale = min(1.0, float(max_edge) / float(max(h, w, 1)))
+                        if scale < 0.99:
+                            img = cv2.resize(img, (max(160, int(w * scale)), max(160, int(h * scale))), interpolation=cv2.INTER_AREA)
+                        ok_e, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+                        if ok_e:
+                            return base64.b64encode(enc.tobytes()).decode("ascii")
+            except Exception:
+                pass
+            finally:
+                tmp_path.unlink(missing_ok=True)
+    return ""
+
+
 def open_folder(folder_key_or_path: str) -> tuple[bool, str]:
     """Open an allowlisted or $HOME folder safely via Explorer (Windows) or xdg-open (Linux)."""
     resolved = resolve_safe_user_path(folder_key_or_path)

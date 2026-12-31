@@ -828,6 +828,34 @@
     handleBargeInInterrupt(trailingCmd || '');
   };
 
+  window.__jarvisScreenProjectionReady = (ok) => {
+    if (ok) {
+      state.screenShareOn = true;
+      syncLiveButtons();
+      showScreenShareCard('Android Live Screen Share ON');
+    }
+  };
+
+  window.__jarvisDirectVoiceTurn = (transcript, reply, provider, nextCmd, pendingJson, combatCore) => {
+    state.recognizing = false;
+    qs('#mic-btn').classList.remove('listening');
+    if (transcript) addChatMessage('user', transcript);
+    if (typeof combatCore === 'boolean') applyThemeState(combatCore);
+    try {
+      const parsedPending = pendingJson ? JSON.parse(pendingJson) : [];
+      if (Array.isArray(parsedPending)) {
+        state.pendingActions = parsedPending;
+        renderConfirmTray();
+      }
+    } catch (_) {}
+    if (reply) {
+      addChatMessage('assistant', reply, provider ? `${provider.toUpperCase()} DIRECT` : 'JARVIS', nextCmd || '');
+      speakText(reply);
+    } else if (state.coreState === 'THINKING') {
+      state.coreState = 'IDLE';
+    }
+  };
+
   function startBargeInMonitor() {
     stopBargeInMonitor();
     // If Web Audio AEC direct mic engine is active, it handles instant RMS barge-in automatically
@@ -1218,8 +1246,8 @@
       }
     }
 
-    const mightSwitchApp = /\b(?:open|launch|start|kholo|khol|chalao|chalu|whatsapp|instagram|insta|capcut|youtube|linkedin|chrome|spotify|gmail|snapchat|telegram|gallery|photos|camera|pic|photo|selfie)\b/i.test(text);
-    if ((fromVoice || state.liveSession) && mightSwitchApp && isNativeApk() && typeof window.JarvisAndroid.ensureLiveOverlayHandoff === 'function') {
+    const mightSwitchApp = /\b(?:open|launch|start|kholo|khol|chalao|chalu|whatsapp|instagram|insta|capcut|youtube|linkedin|chrome|spotify|gmail|snapchat|telegram|gallery|photos|camera|pic|photo|selfie|chat)\b/i.test(text);
+    if ((fromVoice || state.liveSession || state.handsFree) && mightSwitchApp && isNativeApk() && typeof window.JarvisAndroid.ensureLiveOverlayHandoff === 'function') {
       const handedOff = window.JarvisAndroid.ensureLiveOverlayHandoff();
       if (handedOff) applyNativeStatus({ bubble_running: true });
     }
@@ -1324,21 +1352,128 @@
     }
   }
 
-  async function uploadSingleVideo(role, file, resetTargets = false) {
-    const url = `/api/video/upload?role=${encodeURIComponent(role)}&reset=${resetTargets ? '1' : '0'}&filename=${encodeURIComponent(file.name)}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${state.token}`,
-        'Content-Type': file.type || 'video/mp4',
-      },
-      body: file,
+  function uploadSingleVideo(role, file, resetTargets = false, onProgress = null) {
+    return new Promise((resolve, reject) => {
+      if (!file || file.size <= 0) {
+        reject(new Error('Selected video file is empty.'));
+        return;
+      }
+      if (file.size > 200 * 1024 * 1024) {
+        reject(new Error('Video exceeds 200 MB limit. Trim it under 200 MB or use CapCut live editing.'));
+        return;
+      }
+      const url = `/api/video/upload?role=${encodeURIComponent(role)}&reset=${resetTargets ? '1' : '0'}&filename=${encodeURIComponent(file.name)}`;
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url, true);
+      xhr.timeout = 180000;
+      xhr.setRequestHeader('Authorization', `Bearer ${state.token}`);
+      xhr.setRequestHeader('Content-Type', file.type || 'video/mp4');
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && typeof onProgress === 'function') {
+          onProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        let data = null;
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch (_) {
+          data = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && data && data.ok) {
+          resolve(data);
+        } else {
+          reject(new Error((data && data.error) || `Upload failed (HTTP ${xhr.status || 0})`));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error while uploading video. Check PC server connection.'));
+      xhr.ontimeout = () => reject(new Error('Video upload timed out — try a shorter clip or check Wi-Fi.'));
+      xhr.send(file);
     });
-    const data = await res.json();
-    if (!res.ok || !data.ok) {
-      throw new Error(data.error || `Upload failed (${res.status})`);
+  }
+
+  function renderQueuedClips() {
+    const wrap = qs('#queued-clips-list');
+    const files = state.studio.targetFileObjs || [];
+    const uploaded = state.studio.targetUploadedNames || [];
+    const count = Math.max(files.length, uploaded.length);
+    const clearBtn = qs('#clear-batch-btn');
+    const labelEl = qs('#target-file-label');
+
+    if (count === 0) {
+      wrap.classList.add('hidden');
+      wrap.innerHTML = '';
+      clearBtn.classList.add('hidden');
+      labelEl.textContent = 'Pick 1 Video…';
+      labelEl.closest('.drop-tile').classList.remove('ready');
+      qs('#target-batch-count').textContent = '0 clips uploaded';
+      return;
     }
-    return data;
+
+    clearBtn.classList.remove('hidden');
+    labelEl.closest('.drop-tile').classList.add('ready');
+    labelEl.textContent = count === 1
+      ? (files[0]?.name || uploaded[0] || '1 video ready')
+      : `${count} videos ready (+ to add more)`;
+    qs('#target-batch-count').textContent = isStandaloneApk()
+      ? `${count} clip${count > 1 ? 's' : ''} queued (link PC Server to upload & render)`
+      : `${uploaded.length || count} clip${count > 1 ? 's' : ''} uploaded & ready`;
+
+    wrap.classList.remove('hidden');
+    wrap.innerHTML = '';
+    const displayCount = Math.max(files.length, uploaded.length);
+    for (let i = 0; i < displayCount; i++) {
+      const f = files[i];
+      const name = f ? f.name : (uploaded[i] || `clip_${i + 1}.mp4`);
+      const mb = f ? ` (${(f.size / (1024 * 1024)).toFixed(1)} MB)` : '';
+      const chip = document.createElement('div');
+      chip.className = 'queued-chip';
+      const lbl = document.createElement('span');
+      lbl.textContent = `#${i + 1} ${name}${mb}`;
+      chip.appendChild(lbl);
+      wrap.appendChild(chip);
+    }
+  }
+
+  async function handleRawVideoPick(fileList, appendMode) {
+    const picked = Array.from(fileList || []);
+    if (!picked.length) return;
+
+    if (!appendMode) {
+      state.studio.targetFileObjs = [picked[0]];
+      state.studio.targetUploadedNames = [];
+    } else {
+      state.studio.targetFileObjs = [...(state.studio.targetFileObjs || []), ...picked];
+    }
+    renderQueuedClips();
+
+    if (isStandaloneApk()) {
+      qs('#studio-status').textContent = 'Clip added! Link PC Server in SETTINGS to auto-crop & score, or use + Add Video / CapCut live editing.';
+      return;
+    }
+
+    qs('#studio-engine-pill').textContent = 'UPLOADING…';
+    try {
+      const filesToSend = appendMode ? picked : [picked[0]];
+      for (let i = 0; i < filesToSend.length; i++) {
+        const shouldReset = !appendMode && i === 0;
+        const f = filesToSend[i];
+        qs('#studio-status').textContent = `Uploading ${f.name} (0%)…`;
+        const data = await uploadSingleVideo('target', f, shouldReset, (pct) => {
+          qs('#studio-status').textContent = `Uploading ${f.name} (${pct}%)…`;
+        });
+        state.studio.targetUploadedNames = data.target_files || [...state.studio.targetUploadedNames, data.file];
+      }
+      renderQueuedClips();
+      const total = state.studio.targetUploadedNames.length;
+      qs('#studio-engine-pill').textContent = 'READY';
+      qs('#studio-status').textContent = total === 1
+        ? 'Video uploaded! Tap "+ Add Video" to add more clips, or tap Auto-Crop & Match Style!'
+        : `${total} clips uploaded & ready! Add more with + or tap Auto-Crop & Match Style.`;
+    } catch (err) {
+      qs('#studio-engine-pill').textContent = 'ERROR';
+      qs('#studio-status').textContent = err.message || 'Video upload failed';
+    }
   }
 
   qs('#ref-video-input').addEventListener('change', async (e) => {
@@ -1355,59 +1490,37 @@
     }
 
     qs('#studio-engine-pill').textContent = 'ANALYZING…';
-    qs('#studio-status').textContent = `Uploading & analyzing reference ${file.name}…`;
+    qs('#studio-status').textContent = `Uploading reference ${file.name} (0%)…`;
     try {
-      const data = await uploadSingleVideo('ref', file);
+      const data = await uploadSingleVideo('ref', file, false, (pct) => {
+        qs('#studio-status').textContent = `Uploading reference ${file.name} (${pct}%)…`;
+      });
       state.studio.refUploadedName = data.file;
       if (data.blueprint) renderBlueprint(data.blueprint);
       qs('#studio-engine-pill').textContent = 'READY';
-      qs('#studio-status').textContent = `Reference analyzed (${data.blueprint?.pacing_style || 'Ready'}). Now pick 4–5+ raw videos!`;
+      qs('#studio-status').textContent = `Reference analyzed (${data.blueprint?.pacing_style || 'Ready'}). Now upload your first video!`;
     } catch (err) {
       qs('#studio-engine-pill').textContent = 'ERROR';
       qs('#studio-status').textContent = err.message || 'Reference upload failed';
+    } finally {
+      e.target.value = '';
     }
   });
 
   qs('#target-video-input').addEventListener('change', async (e) => {
-    const files = Array.from(e.target.files || []);
-    if (!files.length) return;
-    state.studio.targetFileObjs = files;
+    await handleRawVideoPick(e.target.files, false);
+    e.target.value = '';
+  });
 
-    const labelEl = qs('#target-file-label');
-    labelEl.textContent = files.length === 1 ? files[0].name : `${files.length} videos selected`;
-    labelEl.closest('.drop-tile').classList.add('ready');
-    qs('#target-batch-count').textContent = `${files.length} raw clip${files.length > 1 ? 's' : ''} queued`;
-    qs('#clear-batch-btn').classList.remove('hidden');
-
-    if (isStandaloneApk()) {
-      qs('#studio-status').textContent = 'Link PC Server in SETTINGS for multi-clip AI cropping & scorecard.';
-      return;
-    }
-
-    qs('#studio-engine-pill').textContent = 'UPLOADING…';
-    state.studio.targetUploadedNames = [];
-    try {
-      for (let i = 0; i < files.length; i++) {
-        qs('#studio-status').textContent = `Uploading clip ${i + 1}/${files.length}: ${files[i].name}…`;
-        const data = await uploadSingleVideo('target', files[i], i === 0);
-        state.studio.targetUploadedNames = data.target_files || [...state.studio.targetUploadedNames, data.file];
-      }
-      qs('#studio-engine-pill').textContent = 'READY';
-      qs('#target-batch-count').textContent = `${state.studio.targetUploadedNames.length} raw clips uploaded & ready`;
-      qs('#studio-status').textContent = `${files.length} clips ready! Tap button below to auto-crop, rank best shots & render.`;
-    } catch (err) {
-      qs('#studio-engine-pill').textContent = 'ERROR';
-      qs('#studio-status').textContent = err.message || 'Multi-video upload failed';
-    }
+  qs('#target-add-input').addEventListener('change', async (e) => {
+    await handleRawVideoPick(e.target.files, true);
+    e.target.value = '';
   });
 
   qs('#clear-batch-btn').addEventListener('click', async () => {
     state.studio.targetFileObjs = [];
     state.studio.targetUploadedNames = [];
-    qs('#target-file-label').textContent = 'Pick Multiple Videos…';
-    qs('#target-file-label').closest('.drop-tile').classList.remove('ready');
-    qs('#target-batch-count').textContent = '0 raw clips queued';
-    qs('#clear-batch-btn').classList.add('hidden');
+    renderQueuedClips();
     qs('#clip-rankings-box').classList.add('hidden');
     if (!isStandaloneApk()) {
       try { await api('/api/video/clear', 'POST', {}); } catch (_) {}
@@ -1500,7 +1613,13 @@
             state.pendingActions.push(msg.plan);
             renderConfirmTray();
           }
-        } else if (msg.type === 'screen_nodes') renderScreenNodes(msg.nodes || []);
+        } else if (msg.type === 'screen_nodes') {
+          renderScreenNodes(msg.nodes || []);
+        } else if (msg.type === 'screen_frame' && msg.image_b64) {
+          state.screenShareOn = true;
+          syncLiveButtons();
+          showScreenShareCard(msg.active_app || 'Live Phone Screen', { imageB64: msg.image_b64 });
+        }
       } catch (_) {}
     };
   }

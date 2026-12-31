@@ -304,14 +304,14 @@ object JarvisLocalEngine {
                         "To $recip: \"$msg\"", recip, msg, true,
                         listOf(
                             step("launch_app", mapOf("package" to "com.whatsapp", "app_name" to "WhatsApp")),
-                            step("wait_ms", mapOf("ms" to 1200)),
-                            step("find_click", mapOf("queries" to listOf("Search", "Search…", "com.whatsapp:id/menuitem_search"))),
-                            step("wait_ms", mapOf("ms" to 500)),
-                            step("find_input", mapOf("queries" to listOf("Search…", "Search", "Type a name or number"), "text" to recip)),
-                            step("wait_ms", mapOf("ms" to 900)),
+                            step("wait_ms", mapOf("ms" to 1400)),
+                            step("find_click_optional", mapOf("queries" to listOf("Ask Meta AI or Search", "Search…", "Search", "com.whatsapp:id/menuitem_search", "com.whatsapp:id/search_bar_text"), "partial" to true)),
+                            step("wait_ms", mapOf("ms" to 650)),
+                            step("find_input", mapOf("queries" to listOf("Search…", "Ask Meta AI or Search", "Search", "Type a name or number", "com.whatsapp:id/search_src_text"), "text" to recip, "fallback_any_editable" to true)),
+                            step("wait_ms", mapOf("ms" to 1100)),
                             step("find_click", mapOf("queries" to listOf(recip), "partial" to true, "skip_first_match_if_search_box" to true)),
-                            step("wait_ms", mapOf("ms" to 600)),
-                            step("find_input", mapOf("queries" to listOf("Message", "Type a message", "com.whatsapp:id/entry"), "text" to msg)),
+                            step("wait_ms", mapOf("ms" to 650)),
+                            step("find_input", mapOf("queries" to listOf("Message", "Type a message", "com.whatsapp:id/entry"), "text" to msg, "fallback_any_editable" to true)),
                             step("wait_ms", mapOf("ms" to 300)),
                             step("find_click", mapOf("queries" to listOf("Send", "com.whatsapp:id/send"))),
                         ),
@@ -319,6 +319,44 @@ object JarvisLocalEngine {
                     return JSONObject().apply {
                         put("reply", "WhatsApp preview ready for $recip. Say Yes bhejdo to send, or No to cancel.")
                         put("plan", plan)
+                    }
+                }
+            }
+        }
+
+        // 1b. Open specific WhatsApp chat immediately right in front of user
+        val waOpenChatPats = listOf(
+            Regex("^whatsapp\\s+(?:par|pe|pr|me|mein)\\s*(.+?)\\s+(?:ki|ka|ke)\\s+chat\\s*(?:open\\s*karo|open\\s*krdo|open\\s*kar\\s*do|open|kholo|khol\\s*do|khol|dikhao)$", RegexOption.IGNORE_CASE),
+            Regex("^whatsapp\\s+(?:par|pe|pr|me|mein)\\s+(?:open|kholo|khol|search|show|find)\\s+(.+?)(?:\\s+(?:ki|ka|ke)?\\s*chat)?$", RegexOption.IGNORE_CASE),
+            Regex("^(?:open|show|search)\\s+(.+?)(?:'s)?\\s+(?:whatsapp\\s+)?chat(?:\\s+(?:on|in)\\s+whatsapp)?$", RegexOption.IGNORE_CASE),
+            Regex("^(.+?)\\s+(?:ki|ka|ke)\\s+(?:whatsapp\\s+)?chat\\s*(?:open\\s*karo|open\\s*krdo|open\\s*kar\\s*do|open|kholo|khol\\s*do|khol|dikhao)(?:\\s+(?:whatsapp\\s+(?:par|pe|pr|me|mein)|on\\s+whatsapp))?$", RegexOption.IGNORE_CASE),
+            Regex("^whatsapp\\s+(?:par|pe|pr|me|mein)\\s+(.+?)\\s+(?:ko\\s+)?(?:open\\s*(?:karo|krdo|kar\\s*do)?|kholo|khol\\s*do|khol)$", RegexOption.IGNORE_CASE),
+        )
+        for (pat in waOpenChatPats) {
+            val m = pat.find(cleanedOrig)
+            if (m != null) {
+                val rawRecip = m.groupValues[1].trim(' ', '\'', '"')
+                    .replace(Regex("\\b(?:whatsapp|chat|ka|ki|ke|on|in|open|karo|krdo|kar|do|kholo|khol)\\b", RegexOption.IGNORE_CASE), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                if (rawRecip.isNotEmpty() && rawRecip.lowercase(Locale.ROOT) !in listOf("whatsapp", "app", "chat", "chats", "ko", "par", "pe", "pr")) {
+                    val plan = makePlan(
+                        "whatsapp_open_chat", "WhatsApp", "com.whatsapp", "Open $rawRecip Chat",
+                        "Open WhatsApp and open $rawRecip's chat", rawRecip, "", false,
+                        listOf(
+                            step("launch_app", mapOf("package" to "com.whatsapp", "app_name" to "WhatsApp")),
+                            step("wait_ms", mapOf("ms" to 1400)),
+                            step("find_click_optional", mapOf("queries" to listOf("Ask Meta AI or Search", "Search…", "Search", "com.whatsapp:id/menuitem_search", "com.whatsapp:id/search_bar_text"), "partial" to true)),
+                            step("wait_ms", mapOf("ms" to 650)),
+                            step("find_input", mapOf("queries" to listOf("Search…", "Ask Meta AI or Search", "Search", "Type a name or number", "com.whatsapp:id/search_src_text"), "text" to rawRecip, "fallback_any_editable" to true)),
+                            step("wait_ms", mapOf("ms" to 1100)),
+                            step("find_click", mapOf("queries" to listOf(rawRecip), "partial" to true, "skip_first_match_if_search_box" to true)),
+                        ),
+                    )
+                    return JSONObject().apply {
+                        put("reply", "Opening $rawRecip's WhatsApp chat right in front of you, Sir. Next tell me what to type or say 'scroll'!")
+                        put("plan", plan)
+                        put("execute_now", true)
                     }
                 }
             }
@@ -762,7 +800,7 @@ object JarvisLocalEngine {
             val (okOpen, openMsg) = launchAppDirect(context, "com.lemon.lvoverseas", "CapCut")
             if (!okOpen) return openMsg
             history.add("Opened CapCut")
-            runCatching { Thread.sleep(2200L) }
+            runCatching { Thread.sleep(3200L) }
         }
 
         val acc = JarvisAccessibilityService.instance
@@ -776,9 +814,11 @@ object JarvisLocalEngine {
 
         var pickedMediaOnce = false
         var appliedFilterOnce = false
-        var finalSummary = "Live editing active in front of you, Sir."
+        var splashWaits = 0
+        var dismissedPopupCount = 0
+        var finalSummary = "CapCut editor is active in front of you, Sir. Speak any next step like 'Split', 'Filters', 'Auto captions', or 'Export'!"
 
-        for (stepIdx in 0 until 7) {
+        for (stepIdx in 0 until 12) {
             val activePkg = acc.getActivePackageName()
             val nodes = acc.dumpInteractiveNodes()
             latestNodes = nodes
@@ -820,23 +860,58 @@ object JarvisLocalEngine {
                 }
             }
 
-            // Deterministic offline CapCut live choreographer if no Vision planner responded
+            // Deterministic offline CapCut live choreographer if no Vision planner responded (or splash wait needed)
             if (decided == null && isCapCutEdit) {
                 val labels = (0 until nodes.length()).mapNotNull {
                     nodes.optJSONObject(it)?.optString("label", "")?.trim()?.takeIf { l -> l.isNotEmpty() }
                 }
+                val hasExact = { q: String -> labels.any { it.equals(q, ignoreCase = true) } }
                 val hasLabel = { q: String -> labels.any { it.equals(q, ignoreCase = true) || it.contains(q, ignoreCase = true) } }
+                val popupMatch = if (dismissedPopupCount < 3) {
+                    listOf("Agree and continue", "Agree", "While using the app", "Only this time", "Allow", "Not now", "Maybe later", "Skip", "No thanks", "Got it")
+                        .firstOrNull { p -> hasExact(p) }
+                } else null
+                val inTimeline = hasExact("Split") || (hasExact("Audio") && hasExact("Text")) || hasExact("Export")
+
                 decided = when {
-                    hasLabel("New project") -> JSONObject().put("op", "tap_label").put("target", "New project").put("say", "Tapping New project in CapCut...")
-                    hasLabel("Videos") && !pickedMediaOnce -> {
+                    popupMatch != null -> {
+                        dismissedPopupCount++
+                        JSONObject().put("op", "tap_label").put("target", popupMatch).put("say", "Dismissing '$popupMatch' popup...")
+                    }
+                    !hasLabel("New project") && !pickedMediaOnce && !inTimeline && hasExact("Edit") ->
+                        JSONObject().put("op", "tap_label").put("target", "Edit").put("say", "Opening CapCut Edit tab...")
+                    hasLabel("New project") ->
+                        JSONObject().put("op", "tap_label").put("target", "New project").put("say", "Tapping New project in CapCut...")
+                    (hasLabel("Videos") || hasLabel("Photos") || hasLabel("Recents") || hasLabel("Albums")) && !pickedMediaOnce -> {
                         pickedMediaOnce = true
                         JSONObject().put("op", "tap_first_media").put("say", "Selecting top video clip from gallery...")
                     }
-                    hasLabel("Add (1)") -> JSONObject().put("op", "tap_label").put("target", "Add (1)").put("say", "Adding clip to CapCut timeline...")
-                    hasLabel("Add") && pickedMediaOnce -> JSONObject().put("op", "tap_label").put("target", "Add").put("say", "Loading clip into CapCut timeline...")
-                    hasLabel("Split") && !appliedFilterOnce -> {
+                    hasLabel("Add (1)") ->
+                        JSONObject().put("op", "tap_label").put("target", "Add (1)").put("say", "Adding clip to CapCut timeline...")
+                    hasLabel("Add") && pickedMediaOnce ->
+                        JSONObject().put("op", "tap_label").put("target", "Add").put("say", "Loading clip into CapCut timeline...")
+                    inTimeline && !appliedFilterOnce -> {
                         appliedFilterOnce = true
-                        JSONObject().put("op", "tap_label").put("target", "Filters").put("say", "Clip loaded! Opening Filters right in front of you...")
+                        when {
+                            goalLow.contains("caption") || goalLow.contains("subtitle") ->
+                                JSONObject().put("op", "tap_label").put("target", if (hasLabel("Auto captions")) "Auto captions" else "Text").put("say", "Clip loaded! Opening Captions right in front of you...")
+                            goalLow.contains("split") || goalLow.contains("cut") ->
+                                JSONObject().put("op", "tap_label").put("target", "Split").put("say", "Clip loaded! Tapping Split in front of you...")
+                            goalLow.contains("audio") || goalLow.contains("music") ->
+                                JSONObject().put("op", "tap_label").put("target", "Audio").put("say", "Clip loaded! Opening Audio tools...")
+                            goalLow.contains("adjust") || goalLow.contains("color") ->
+                                JSONObject().put("op", "tap_label").put("target", "Adjust").put("say", "Clip loaded! Opening Adjust tools...")
+                            hasLabel("Filters") ->
+                                JSONObject().put("op", "tap_label").put("target", "Filters").put("say", "Clip loaded! Opening Filters right in front of you...")
+                            hasLabel("Edit") ->
+                                JSONObject().put("op", "tap_label").put("target", "Edit").put("say", "Clip loaded! Opening Edit tools in front of you...")
+                            else ->
+                                JSONObject().put("op", "done").put("say", "CapCut timeline is ready in front of you! Tell me 'Split', 'Auto captions', 'Filters', 'Adjust', or 'Export'.")
+                        }
+                    }
+                    labels.size < 3 && splashWaits < 3 -> {
+                        splashWaits++
+                        JSONObject().put("op", "wait_ms").put("ms", 1400).put("say", "Waiting for CapCut splash screen to load...")
                     }
                     else -> JSONObject().put("op", "done").put("say", "CapCut timeline is ready in front of you! Tell me 'Split', 'Auto captions', 'Filters', 'Adjust', or 'Export'.")
                 }
@@ -906,6 +981,7 @@ object JarvisLocalEngine {
         val prompt = "You are JARVIS Autonomous Android Agent executing a user's request step-by-step live in front of them.\n" +
             "Goal: $goal\nStep: $stepIdx\nActive Package: $activePkg\nPrevious: ${history.joinToString("; ").ifEmpty { "None" }}\n" +
             "Visible Nodes: $compactNodes\n\n" +
+            "If splash screen is loading (nodes < 3), return op=\"wait_ms\" ms=1300. If popup/ad/permission (Skip, Close, Not now, Agree, Allow) blocks UI, dismiss it first. For CapCut, ensure Edit tab -> New project -> tap_first_media -> Add -> Filters/Split/Captions.\n" +
             "Reply ONLY with valid JSON for the SINGLE next action:\n" +
             "Allowed `op`: \"launch_app\"(app), \"tap_label\"(target), \"tap_xy\"(x,y), \"tap_first_media\", \"tap_shutter\", \"type_text\"(text), \"scroll\"(direction=down|up|left|right), \"wait_ms\"(ms), \"done\".\n" +
             "Schema: {\"op\":\"...\",\"target\":\"\",\"text\":\"\",\"app\":\"\",\"direction\":\"\",\"x\":0,\"y\":0,\"ms\":900,\"say\":\"brief status\"}"
@@ -941,18 +1017,22 @@ object JarvisLocalEngine {
 
     fun analyzeLiveScreen(context: Context, question: String, allowScreenshot: Boolean = true): JSONObject {
         val acc = JarvisAccessibilityService.instance
-            ?: return JSONObject().apply {
+        val projFrame = JarvisScreenProjectionService.latestFrameB64
+        val projActive = JarvisScreenProjectionService.isActive && !projFrame.isNullOrBlank()
+        if (acc == null && !projActive) {
+            return JSONObject().apply {
                 put("ok", false)
-                put("suggestion", "Enable Accessibility UI Agent in SETTINGS so JARVIS can see your active screen and suggest next steps.")
+                put("suggestion", "Screen Share permission grant karein ya Accessibility ON karein tab JARVIS live screen dekh sakta hai.")
                 put("next_command", "")
             }
+        }
 
-        val activePkg = acc.getActivePackageName()
-        val nodes = acc.dumpInteractiveNodes()
+        val activePkg = acc?.getActivePackageName().orEmpty().ifEmpty { if (projActive) "Android Live Screen" else "" }
+        val nodes = acc?.dumpInteractiveNodes() ?: JSONArray()
         latestNodes = nodes
 
-        var imgB64: String? = null
-        if (allowScreenshot) {
+        var imgB64: String? = if (projActive) projFrame else null
+        if (imgB64.isNullOrBlank() && allowScreenshot && acc != null) {
             val latch = java.util.concurrent.CountDownLatch(1)
             acc.captureScreenBase64 { b64 ->
                 imgB64 = b64
@@ -1155,6 +1235,139 @@ object JarvisLocalEngine {
             }
         }
         return null
+    }
+
+    fun processDirectAudioBytes(context: Context, wavBytes: ByteArray): JSONObject {
+        val prefs = context.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+        val host = prefs.getString("server_host", "")?.trim().orEmpty()
+        val port = prefs.getInt("http_port", 8765)
+        val token = prefs.getString("token", "")?.trim().orEmpty()
+        val gemKey = prefs.getString("device_gemini_key", "")?.trim().orEmpty()
+        val audioB64 = JarvisAudioVoiceEngine.encodeWavBase64(wavBytes)
+
+        var scrB64 = if (JarvisScreenProjectionService.isActive) JarvisScreenProjectionService.latestFrameB64.orEmpty() else ""
+        if (scrB64.isEmpty() && screenShareActive) {
+            JarvisAccessibilityService.instance?.let { acc ->
+                val latch = java.util.concurrent.CountDownLatch(1)
+                acc.captureScreenBase64 { b ->
+                    scrB64 = b ?: ""
+                    latch.countDown()
+                }
+                runCatching { latch.await(1600L, TimeUnit.MILLISECONDS) }
+            }
+        }
+        val activePkg = JarvisAccessibilityService.instance?.getActivePackageName().orEmpty()
+
+        // Priority 1: Direct PC Server `/api/voice_chat` (no STT hop on phone!)
+        if (host.isNotEmpty() && token.isNotEmpty()) {
+            val srvObj = runCatching {
+                val payload = JSONObject().apply {
+                    put("audio_b64", audioB64)
+                    put("mime_type", "audio/wav")
+                    put("screen_image_b64", scrB64)
+                    put("active_app", activePkg)
+                }
+                val req = Request.Builder()
+                    .url("http://$host:$port/api/voice_chat")
+                    .addHeader("Authorization", "Bearer $token")
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) JSONObject(resp.body?.string() ?: "{}") else null
+                }
+            }.getOrNull()
+            if (srvObj != null && !srvObj.optString("reply", "").isNullOrBlank()) {
+                val tr = srvObj.optString("transcript", "").trim()
+                val cmdExecutedOrPending = srvObj.optBoolean("executed", false) ||
+                    (srvObj.optJSONArray("pending_actions")?.length() ?: 0) > 0
+                if (tr.isNotEmpty() && !cmdExecutedOrPending && activePkg.isNotEmpty()) {
+                    // Check if on-device CapCut/Accessibility route can also execute straight on phone!
+                    val localAttempt = runCatching {
+                        JSONObject(handleLocalApi(context, "/api/chat", JSONObject().put("text", tr).toString()))
+                    }.getOrNull()
+                    if (localAttempt != null && localAttempt.optBoolean("executed", false)) {
+                        localAttempt.put("transcript", tr)
+                        return localAttempt
+                    }
+                }
+                return srvObj
+            }
+        }
+
+        // Priority 2: Direct On-Device Gemini Audio -> Single-Shot Response (~1.0s)
+        if (gemKey.isNotEmpty()) {
+            val sys = "You are J.A.R.V.I.S. talking warmly and naturally like a close real friend ('bhai / yaar' in Hinglish, natural friend in English).\n" +
+                "Active Phone App: ${activePkg.ifEmpty { "Unknown" }}\n" +
+                "Listen directly to the user's audio (English/Hindi/Hinglish) and return ONLY JSON:\n" +
+                "- \"transcript\": exact phrase the user spoke\n" +
+                "- \"intent\": \"command\" if asking to open/control any phone app (CapCut/WhatsApp/Instagram/Camera/Split/Filter/Text/Export/Scroll/Tap) else \"chat\"\n" +
+                "- \"reply\": concise natural friendly answer (1-2 crisp sentences, or empty if command)"
+            val parts = JSONArray().put(JSONObject().put("text", "Understand the user's voice turn and output the JSON object."))
+            if (scrB64.length > 64) {
+                parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", scrB64)))
+            }
+            parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "audio/wav").put("data", audioB64)))
+
+            val contentsArr = JSONArray()
+            val histCopy = synchronized(deviceChatHistory) { deviceChatHistory.toList() }
+            for ((role, msg) in histCopy.takeLast(8)) {
+                contentsArr.put(JSONObject().put("role", role).put("parts", JSONArray().put(JSONObject().put("text", msg))))
+            }
+            contentsArr.put(JSONObject().put("role", "user").put("parts", parts))
+
+            val bodyJson = JSONObject().apply {
+                put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
+                put("contents", contentsArr)
+                put("generationConfig", JSONObject().apply {
+                    put("temperature", 0.45)
+                    put("maxOutputTokens", 240)
+                })
+            }
+            val req = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=$gemKey")
+                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val parsedTurn = runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null else {
+                        val txt = JSONObject(resp.body?.string() ?: "{}")
+                            .optJSONArray("candidates")?.optJSONObject(0)
+                            ?.optJSONObject("content")?.optJSONArray("parts")
+                            ?.optJSONObject(0)?.optString("text", "")?.trim().orEmpty()
+                        JarvisAudioVoiceEngine.parseTurnJson(txt)
+                    }
+                }
+            }.getOrNull()
+
+            if (parsedTurn != null) {
+                val transcript = parsedTurn.optString("transcript", "").trim()
+                val intent = parsedTurn.optString("intent", "chat").lowercase(Locale.ROOT)
+                val reply = parsedTurn.optString("reply", "").trim()
+                if (intent == "command" && transcript.isNotEmpty()) {
+                    val routed = JSONObject(handleLocalApi(context, "/api/chat", JSONObject().put("text", transcript).toString()))
+                    routed.put("transcript", transcript)
+                    return routed
+                }
+                val finalReply = reply.ifEmpty { "Haan bhai, bolo!" }
+                if (transcript.isNotEmpty()) {
+                    synchronized(deviceChatHistory) {
+                        deviceChatHistory.add(Pair("user", transcript))
+                        deviceChatHistory.add(Pair("model", finalReply))
+                        while (deviceChatHistory.size > 12) deviceChatHistory.removeAt(0)
+                    }
+                }
+                return JSONObject().apply {
+                    put("transcript", transcript)
+                    put("reply", finalReply)
+                    put("provider", "gemini-direct")
+                    put("pending_actions", JSONArray())
+                    put("await_voice_confirm", false)
+                    put("executed", false)
+                }
+            }
+        }
+
+        return JSONObject().put("fallback_needed", true).put("reply", "")
     }
 
     private fun askDeviceGemini(context: Context, userText: String): String {

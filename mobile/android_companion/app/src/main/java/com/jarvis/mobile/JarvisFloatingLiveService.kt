@@ -121,6 +121,7 @@ class JarvisFloatingLiveService : Service() {
 
     private var recognizer: SpeechRecognizer? = null
     private var bargeInRecognizer: SpeechRecognizer? = null
+    private var directAudioEngine: JarvisAudioVoiceEngine? = null
     private var isSpeakingTts: Boolean = false
     private var tts: TextToSpeech? = null
     private var ttsReady: Boolean = false
@@ -506,8 +507,11 @@ class JarvisFloatingLiveService : Service() {
                     override fun onDone(utteranceId: String?) {
                         isSpeakingTts = false
                         mainHandler.post { stopBargeInDuringSpeech() }
-                        JarvisWakeService.setUiMicBusy(false)
-                        if (continuousMode && isRunning) {
+                        val directActive = directAudioEngine?.isRunning == true
+                        JarvisWakeService.setUiMicBusy(continuousMode || directActive)
+                        if (directActive) {
+                            setOrbUiState("LISTENING")
+                        } else if (continuousMode && isRunning) {
                             setOrbUiState("LISTENING")
                             mainHandler.postDelayed({ startSingleListen() }, 320L)
                         } else {
@@ -519,8 +523,8 @@ class JarvisFloatingLiveService : Service() {
                     override fun onError(utteranceId: String?) {
                         isSpeakingTts = false
                         mainHandler.post { stopBargeInDuringSpeech() }
-                        JarvisWakeService.setUiMicBusy(false)
-                        setOrbUiState("IDLE")
+                        JarvisWakeService.setUiMicBusy(continuousMode || directAudioEngine?.isRunning == true)
+                        setOrbUiState(if (directAudioEngine?.isRunning == true) "LISTENING" else "IDLE")
                     }
                 })
             }
@@ -634,9 +638,55 @@ class JarvisFloatingLiveService : Service() {
         if (res != TextToSpeech.SUCCESS) {
             isSpeakingTts = false
             if (continuousMode) scheduleNextListen(500L) else setOrbUiState("IDLE")
-        } else if (continuousMode) {
+        } else if (continuousMode && directAudioEngine?.isRunning != true) {
             startBargeInDuringSpeech()
         }
+    }
+
+    private fun startDirectAudioCaptureLoop(): Boolean {
+        if (directAudioEngine?.isRunning == true) return true
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic || !JarvisAudioVoiceEngine.hasDirectVoiceBackend(this)) return false
+        val eng = JarvisAudioVoiceEngine(
+            isTtsSpeaking = { isSpeakingTts },
+            onBargeIn = {
+                isSpeakingTts = false
+                runCatching { tts?.stop() }
+                setOrbUiState("LISTENING", "Interrupted — Listening to you…")
+            },
+            onSpeechStarted = {
+                isListening = true
+                setOrbUiState("LISTENING", "Direct Voice Active • Speak anything…")
+            },
+            onAudioReady = { wavBytes ->
+                isListening = false
+                setOrbUiState("THINKING", "Processing voice directly…")
+                ioExecutor.execute {
+                    val res = JarvisLocalEngine.processDirectAudioBytes(this@JarvisFloatingLiveService, wavBytes)
+                    if (res.optBoolean("fallback_needed", false)) {
+                        mainHandler.post {
+                            directAudioEngine?.stop()
+                            directAudioEngine = null
+                            if (continuousMode && isRunning) startSingleListen()
+                        }
+                        return@execute
+                    }
+                    val tr = res.optString("transcript", "").trim()
+                    val rep = res.optString("reply", "").trim().ifEmpty { "Done." }
+                    mainHandler.post {
+                        if (tr.isNotEmpty()) transcriptTxt?.text = "You: \"$tr\"\nJARVIS: $rep"
+                        speak(rep)
+                    }
+                }
+            },
+        )
+        val ok = eng.start()
+        if (ok) {
+            directAudioEngine = eng
+            isListening = true
+            setOrbUiState("LISTENING", "Direct Voice Live • Speak anytime over CapCut/WhatsApp…")
+        }
+        return ok
     }
 
     private fun scheduleNextListen(delayMs: Long = 280L) {
@@ -661,9 +711,11 @@ class JarvisFloatingLiveService : Service() {
             startSingleListen()
             return
         }
-        if (continuousMode || isListening) {
+        if (continuousMode || isListening || directAudioEngine?.isRunning == true) {
             continuousMode = false
             isListening = false
+            directAudioEngine?.stop()
+            directAudioEngine = null
             runCatching {
                 recognizer?.cancel()
                 recognizer?.destroy()
@@ -677,7 +729,9 @@ class JarvisFloatingLiveService : Service() {
     }
 
     private fun startSingleListen() {
-        if (!isRunning || isListening) return
+        if (!isRunning) return
+        if (startDirectAudioCaptureLoop()) return
+        if (isListening) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             setOrbUiState("IDLE", "Android Speech Recognition unavailable on this device.")
             continuousMode = false
@@ -776,23 +830,41 @@ class JarvisFloatingLiveService : Service() {
     }
 
     private fun toggleScreenShare() {
-        val next = !screenShareEnabled
-        setScreenShareMode(next)
-        if (next) {
-            triggerScreenSuggestion()
-        } else {
+        val projActive = JarvisScreenProjectionService.isActive
+        if (screenShareEnabled && projActive) {
+            JarvisScreenProjectionService.stop(this)
+            setScreenShareMode(false)
             setOrbUiState(if (continuousMode) "LISTENING" else "IDLE", "Screen Share paused.")
+            return
+        }
+        setScreenShareMode(true)
+        if (!projActive) {
+            if (JarvisScreenProjectionService.hasCachedPermission()) {
+                JarvisScreenProjectionService.startFromCache(this)
+                mainHandler.postDelayed({ triggerScreenSuggestion() }, 600L)
+            } else if (JarvisAccessibilityService.instance == null) {
+                setOrbUiState("LISTENING", "Granting Screen Share permission…")
+                runCatching {
+                    startActivity(
+                        Intent(this, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            putExtra(MainActivity.EXTRA_REQUEST_SCREEN_SHARE, true)
+                        }
+                    )
+                }
+            } else {
+                triggerScreenSuggestion()
+            }
+        } else {
+            triggerScreenSuggestion()
         }
     }
 
     private fun triggerScreenSuggestion() {
         val acc = JarvisAccessibilityService.instance
-        if (acc == null) {
-            setOrbUiState("IDLE", "Accessibility Permission OFF — Settings me 'JARVIS Phone Agent' ON karein.")
-            speak("Accessibility permission off hai. Settings me Jarvis Phone Agent on karein tab screen share chalega.")
-            runCatching {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }
+        val projReady = JarvisScreenProjectionService.isActive && !JarvisScreenProjectionService.latestFrameB64.isNullOrBlank()
+        if (acc == null && !projReady) {
+            setOrbUiState("IDLE", "Grant Screen Share or enable Accessibility for live analysis.")
             return
         }
         setOrbUiState("THINKING", "Reading live screen & checking next steps...")
@@ -904,6 +976,9 @@ class JarvisFloatingLiveService : Service() {
         isListening = false
         JarvisWakeService.setUiMicBusy(false)
         pulseAnim?.cancel()
+        directAudioEngine?.stop()
+        directAudioEngine = null
+        stopBargeInDuringSpeech()
         runCatching { recognizer?.destroy() }
         runCatching { tts?.stop(); tts?.shutdown() }
         orbView?.let { runCatching { windowManager.removeView(it) } }

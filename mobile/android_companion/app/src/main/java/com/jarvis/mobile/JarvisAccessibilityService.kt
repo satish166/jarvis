@@ -54,6 +54,13 @@ class JarvisAccessibilityService : AccessibilityService() {
         rootInActiveWindow?.packageName?.toString()?.trim().orEmpty()
 
     fun captureScreenBase64(callback: (String?) -> Unit) {
+        if (JarvisScreenProjectionService.isActive) {
+            val projFrame = JarvisScreenProjectionService.latestFrameB64
+            if (!projFrame.isNullOrBlank()) {
+                callback(projFrame)
+                return
+            }
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             callback(null)
             return
@@ -103,7 +110,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     private fun collectNodes(node: AccessibilityNodeInfo?, out: JSONArray) {
-        if (node == null || out.length() >= 80) return
+        if (node == null || out.length() >= 160) return
         val txt = node.text?.toString()?.trim() ?: ""
         val hint = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             node.hintText?.toString()?.trim() ?: ""
@@ -113,9 +120,10 @@ class JarvisAccessibilityService : AccessibilityService() {
         val cls = node.className?.toString() ?: ""
         val editable = node.isEditable || cls.contains("EditText")
         val labelTxt = txt.ifEmpty { desc.ifEmpty { hint } }
-        if (labelTxt.isNotEmpty() || node.isClickable || editable || node.isScrollable) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val visibleOnScreen = rect.width() >= 4 && rect.height() >= 4 && rect.right > 0 && rect.bottom > 0
+        if (visibleOnScreen && (labelTxt.isNotEmpty() || node.isClickable || editable || node.isScrollable)) {
             val obj = JSONObject()
             obj.put("text", txt)
             obj.put("hint", hint)
@@ -166,16 +174,34 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     private fun clickNodeOrAncestor(target: AccessibilityNodeInfo): Boolean {
-        var cur: AccessibilityNodeInfo? = target
-        while (cur != null) {
+        val dm = resources.displayMetrics
+        val targetRect = Rect()
+        target.getBoundsInScreen(targetRect)
+
+        // First try clicking the target leaf itself if clickable
+        if (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true
+        }
+        // Only climb to a tight parent wrapper (avoid wide RecyclerView toolbars in CapCut/Instagram!)
+        var cur: AccessibilityNodeInfo? = target.parent
+        var hops = 0
+        while (cur != null && hops < 3) {
             if (cur.isClickable) {
-                return cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                val pRect = Rect()
+                cur.getBoundsInScreen(pRect)
+                val tightWrapper = pRect.width() < (dm.widthPixels * 0.72f) && pRect.height() < (dm.heightPixels * 0.25f)
+                if (tightWrapper && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true
+                }
+                break
             }
             cur = cur.parent
+            hops++
         }
-        val rect = Rect()
-        target.getBoundsInScreen(rect)
-        return tapCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+        if (targetRect.width() > 2 && targetRect.height() > 2) {
+            return tapCoordinates(targetRect.centerX().toFloat(), targetRect.centerY().toFloat())
+        }
+        return false
     }
 
     private fun tapCoordinates(x: Float, y: Float): Boolean {
@@ -214,6 +240,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     private fun setNodeText(node: AccessibilityNodeInfo, value: String): Boolean {
         clickNodeOrAncestor(node)
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        runCatching { Thread.sleep(100L) }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
         }
@@ -414,8 +441,14 @@ class JarvisAccessibilityService : AccessibilityService() {
                         if (hits.isNotEmpty()) {
                             targetNode = if (op == "find_input") {
                                 hits.firstOrNull { it.isEditable } ?: hits.first()
-                            } else if (params.optBoolean("skip_first_match_if_search_box", false) && hits.size > 1) {
-                                hits.firstOrNull { !it.isEditable } ?: hits[1]
+                            } else if (params.optBoolean("skip_first_match_if_search_box", false)) {
+                                val nonSearch = hits.filter { h ->
+                                    val rid = h.viewIdResourceName?.lowercase() ?: ""
+                                    !h.isEditable && !rid.contains("search")
+                                }
+                                nonSearch.firstOrNull { it.isClickable }
+                                    ?: nonSearch.firstOrNull()
+                                    ?: if (hits.size > 1) hits[1] else null
                             } else {
                                 hits.firstOrNull { it.isClickable } ?: hits.first()
                             }

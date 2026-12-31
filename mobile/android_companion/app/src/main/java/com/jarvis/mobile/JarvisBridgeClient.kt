@@ -36,6 +36,19 @@ object JarvisBridgeClient {
         token = pairingToken.trim()
         if (serverHost.isEmpty() || token.isEmpty()) return
 
+        JarvisScreenProjectionService.onFrameCaptured = { b64 ->
+            val ws = webSocket
+            if (ws != null) {
+                val activePkg = JarvisAccessibilityService.instance?.getActivePackageName().orEmpty().ifEmpty { "Android Screen" }
+                val payload = JSONObject().apply {
+                    put("type", "screen_frame")
+                    put("image_b64", b64)
+                    put("active_app", activePkg)
+                }
+                ws.send(payload.toString())
+            }
+        }
+
         disconnect()
         val url = "ws://$serverHost:$wsPort/ws/android?token=$token"
         val req = Request.Builder().url(url).build()
@@ -99,6 +112,23 @@ object JarvisBridgeClient {
     private fun handleIncoming(ws: WebSocket, raw: String) {
         val msg = runCatching { JSONObject(raw) }.getOrNull() ?: return
         val msgType = msg.optString("type")
+        if (msgType == "run_goal") {
+            val actionId = msg.optString("action_id")
+            val goal = msg.optString("goal")
+            val ctx = activeContext
+            val summary = if (ctx != null && goal.isNotBlank()) {
+                JarvisLocalEngine.runLiveGoalAgent(ctx, goal) {}
+            } else "Missing context or goal"
+            ws.send(
+                JSONObject().apply {
+                    put("type", "execution_result")
+                    put("action_id", actionId)
+                    put("ok", true)
+                    put("message", summary)
+                }.toString()
+            )
+            return
+        }
         if (msgType == "capture_screen") {
             val actionId = msg.optString("action_id")
             val acc = JarvisAccessibilityService.instance

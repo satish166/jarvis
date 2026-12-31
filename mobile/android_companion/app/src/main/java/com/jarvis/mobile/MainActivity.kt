@@ -7,6 +7,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -61,6 +62,14 @@ class MainActivity : AppCompatActivity() {
     private var transientStandalone: Boolean = false
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private lateinit var fileChooserLauncher: ActivityResultLauncher<Intent>
+    private lateinit var screenShareLauncher: ActivityResultLauncher<Intent>
+    private var pendingOrbScreenShareAfterPerm: Boolean = false
+    private var directAudioEngine: JarvisAudioVoiceEngine? = null
+    private var pendingStartLiveOrbAfterMic: Boolean = false
+
+    companion object {
+        const val EXTRA_REQUEST_SCREEN_SHARE = "jarvis_request_screen_share"
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -75,16 +84,45 @@ class MainActivity : AppCompatActivity() {
             fileUploadCallback = null
             if (cb == null) return@registerForActivityResult
             if (result.resultCode == RESULT_OK) {
-                val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-                if (uris != null && uris.isNotEmpty()) {
-                    cb.onReceiveValue(uris)
-                } else if (result.data?.data != null) {
-                    cb.onReceiveValue(arrayOf(result.data!!.data!!))
+                val collected = mutableListOf<Uri>()
+                val parsed = runCatching {
+                    WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+                }.getOrNull()
+                if (parsed != null && parsed.isNotEmpty()) {
+                    collected.addAll(parsed)
                 } else {
-                    cb.onReceiveValue(null)
+                    result.data?.clipData?.let { cd ->
+                        for (idx in 0 until cd.itemCount) {
+                            cd.getItemAt(idx)?.uri?.let { collected.add(it) }
+                        }
+                    }
+                    result.data?.data?.let { single ->
+                        if (!collected.contains(single)) collected.add(single)
+                    }
                 }
+                cb.onReceiveValue(if (collected.isNotEmpty()) collected.toTypedArray() else null)
             } else {
                 cb.onReceiveValue(null)
+            }
+        }
+
+        screenShareLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val launchOrb = pendingOrbScreenShareAfterPerm
+            pendingOrbScreenShareAfterPerm = false
+            val data = result.data
+            if (result.resultCode == RESULT_OK && data != null) {
+                JarvisScreenProjectionService.startWithGrant(this, result.resultCode, data)
+                Toast.makeText(this, "Live Screen Share ON!", Toast.LENGTH_SHORT).show()
+                if (launchOrb && (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this))) {
+                    JarvisFloatingLiveService.start(this, autoListen = true, screenShare = true)
+                }
+                mainHandler.postDelayed({
+                    pushNativeStatusToWeb()
+                    webView.evaluateJavascript("window.__jarvisScreenProjectionReady && window.__jarvisScreenProjectionReady(true);", null)
+                }, 250L)
+            } else {
+                Toast.makeText(this, "Screen Share permission cancelled.", Toast.LENGTH_SHORT).show()
+                pushNativeStatusToWeb()
             }
         }
 
@@ -154,16 +192,27 @@ class MainActivity : AppCompatActivity() {
                 ): Boolean {
                     fileUploadCallback?.onReceiveValue(null)
                     fileUploadCallback = filePathCallback
-                    val intent = runCatching {
-                        fileChooserParams?.createIntent()
-                    }.getOrNull() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                    val acceptVideo = fileChooserParams?.acceptTypes?.any { it.contains("video", ignoreCase = true) } != false
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "video/*"
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        type = if (acceptVideo) "video/*" else "*/*"
+                        if (fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        }
                     }
                     return try {
-                        fileChooserLauncher.launch(intent)
+                        fileChooserLauncher.launch(Intent.createChooser(intent, "Select Video Clip"))
                         true
                     } catch (_: ActivityNotFoundException) {
+                        val fallback = runCatching { fileChooserParams?.createIntent() }.getOrNull()
+                        if (fallback != null) {
+                            try {
+                                fileChooserLauncher.launch(fallback)
+                                return true
+                            } catch (_: ActivityNotFoundException) {
+                            }
+                        }
                         fileUploadCallback?.onReceiveValue(null)
                         fileUploadCallback = null
                         false
@@ -245,10 +294,118 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopDirectAudioLoop()
         stopBargeInListener()
         runCatching { uiRecognizer?.destroy() }
         runCatching { tts?.shutdown() }
         super.onDestroy()
+    }
+
+    private fun stopDirectAudioLoop() {
+        directAudioEngine?.stop()
+        directAudioEngine = null
+    }
+
+    private fun ensureDirectAudioLoop(): Boolean {
+        if (!hasMicPermission() || !JarvisAudioVoiceEngine.hasDirectVoiceBackend(this)) return false
+        if (directAudioEngine?.isRunning == true) return true
+        val engine = JarvisAudioVoiceEngine(
+            isTtsSpeaking = { isSpeakingTts },
+            onBargeIn = {
+                isSpeakingTts = false
+                runCatching { tts?.stop() }
+                mainHandler.post {
+                    webView.evaluateJavascript("window.__jarvisTtsDone && window.__jarvisTtsDone();", null)
+                    webView.evaluateJavascript("const vs = document.querySelector('#voice-status'); if (vs) vs.textContent = 'Interrupted — Listening…';", null)
+                }
+            },
+            onSpeechStarted = {
+                mainHandler.post {
+                    webView.evaluateJavascript(
+                        "document.querySelector('#mic-btn')?.classList.add('listening'); const vs = document.querySelector('#voice-status'); if (vs) vs.textContent = 'Direct Voice • Speak anything…';",
+                        null,
+                    )
+                }
+            },
+            onAudioReady = { wavBytes ->
+                mainHandler.post {
+                    webView.evaluateJavascript(
+                        "document.querySelector('#mic-btn')?.classList.remove('listening'); const vs = document.querySelector('#voice-status'); if (vs) vs.textContent = 'Sending voice directly to Gemini…';",
+                        null,
+                    )
+                }
+                apiExecutor.execute {
+                    val res = JarvisLocalEngine.processDirectAudioBytes(this@MainActivity, wavBytes)
+                    if (res.optBoolean("fallback_needed", false)) {
+                        mainHandler.post {
+                            stopDirectAudioLoop()
+                            startVoiceInputFallback("en-IN")
+                        }
+                        return@execute
+                    }
+                    val tr = res.optString("transcript", "")
+                    val rep = res.optString("reply", "")
+                    val prov = res.optString("provider", "gemini-direct")
+                    val nextCmd = res.optString("next_command", "")
+                    val pend = (res.optJSONArray("pending_actions") ?: org.json.JSONArray()).toString()
+                    val hasCombat = res.has("combat_core")
+                    val combatVal = res.optBoolean("combat_core", false)
+                    mainHandler.post {
+                        webView.evaluateJavascript(
+                            "window.__jarvisDirectVoiceTurn && window.__jarvisDirectVoiceTurn(${JSONObject.quote(tr)}, ${JSONObject.quote(rep)}, ${JSONObject.quote(prov)}, ${JSONObject.quote(nextCmd)}, ${JSONObject.quote(pend)}, ${if (hasCombat) combatVal.toString() else "null"});",
+                            null,
+                        )
+                    }
+                }
+            },
+        )
+        val ok = engine.start()
+        if (ok) directAudioEngine = engine
+        return ok
+    }
+
+    private fun startVoiceInputFallback(lang: String) {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            webView.evaluateJavascript("window.__jarvisVoiceError(0);", null)
+            return
+        }
+        val rec = SpeechRecognizer.createSpeechRecognizer(this)
+        uiRecognizer = rec
+        rec.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(error: Int) {
+                webView.evaluateJavascript("window.__jarvisVoiceError($error);", null)
+            }
+
+            override fun onResults(results: Bundle?) {
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                webView.evaluateJavascript("window.__jarvisVoiceResult(${JSONObject.quote(spoken)});", null)
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val part = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                if (!part.isNullOrBlank()) {
+                    webView.evaluateJavascript("window.__jarvisVoicePartial(${JSONObject.quote(part)});", null)
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang.ifBlank { "en-IN" })
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+        }
+        runCatching { rec.startListening(intent) }.onFailure {
+            webView.evaluateJavascript("window.__jarvisVoiceError(8);", null)
+        }
     }
 
     private fun stopBargeInListener() {
@@ -261,7 +418,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startBargeInListener() {
-        if (!hasMicPermission() || !SpeechRecognizer.isRecognitionAvailable(this)) return
+        if (directAudioEngine?.isRunning == true || !hasMicPermission() || !SpeechRecognizer.isRecognitionAvailable(this)) return
         stopBargeInListener()
         mainHandler.postDelayed({
             if (!isSpeakingTts) return@postDelayed
@@ -334,6 +491,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleIncomingIntent(inIntent: Intent?) {
+        if (inIntent?.getBooleanExtra(EXTRA_REQUEST_SCREEN_SHARE, false) == true) {
+            inIntent.removeExtra(EXTRA_REQUEST_SCREEN_SHARE)
+            pendingOrbScreenShareAfterPerm = true
+            mainHandler.postDelayed({ requestNativeScreenShare() }, 250L)
+        }
         val triggered = inIntent?.getBooleanExtra(JarvisWakeService.EXTRA_WAKE_TRIGGERED, false) ?: false
         if (triggered) {
             val cmd = inIntent?.getStringExtra(JarvisWakeService.EXTRA_WAKE_COMMAND)?.trim() ?: ""
@@ -342,6 +504,11 @@ class MainActivity : AppCompatActivity() {
             inIntent?.removeExtra(JarvisWakeService.EXTRA_WAKE_TRIGGERED)
             inIntent?.removeExtra(JarvisWakeService.EXTRA_WAKE_COMMAND)
         }
+    }
+
+    private fun requestNativeScreenShare() {
+        val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager ?: return
+        runCatching { screenShareLauncher.launch(mgr.createScreenCaptureIntent()) }
     }
 
     private fun flushPendingWake() {
@@ -370,7 +537,7 @@ class MainActivity : AppCompatActivity() {
             put("wake_enabled", wakePref)
             put("wake_running", JarvisWakeService.isRunning)
             put("bubble_running", JarvisFloatingLiveService.isRunning)
-            put("screen_share", JarvisFloatingLiveService.isScreenShareActive)
+            put("screen_share", JarvisScreenProjectionService.isActive || JarvisFloatingLiveService.isScreenShareActive)
             put("standalone", host.isBlank() || token.isBlank())
             put("server_host", host)
             put("http_port", httpPort)
@@ -419,7 +586,7 @@ class MainActivity : AppCompatActivity() {
                         mainHandler.post {
                             isSpeakingTts = false
                             stopBargeInListener()
-                            JarvisWakeService.setUiMicBusy(false)
+                            JarvisWakeService.setUiMicBusy(directAudioEngine?.isRunning == true || JarvisFloatingLiveService.isRunning)
                             webView.evaluateJavascript("window.__jarvisTtsDone();", null)
                         }
                     }
@@ -429,7 +596,7 @@ class MainActivity : AppCompatActivity() {
                         mainHandler.post {
                             isSpeakingTts = false
                             stopBargeInListener()
-                            JarvisWakeService.setUiMicBusy(false)
+                            JarvisWakeService.setUiMicBusy(directAudioEngine?.isRunning == true || JarvisFloatingLiveService.isRunning)
                             webView.evaluateJavascript("window.__jarvisTtsDone();", null)
                         }
                     }
@@ -583,6 +750,7 @@ class MainActivity : AppCompatActivity() {
             val ovlOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this@MainActivity)
             if (!ovlOk) return false
             mainHandler.post {
+                stopDirectAudioLoop()
                 isSpeakingTts = false
                 stopBargeInListener()
                 runCatching { tts?.stop() }
@@ -614,6 +782,7 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
             mainHandler.post {
+                stopDirectAudioLoop()
                 if (!hasMicPermission()) ensureRuntimePermissions()
                 val intent = Intent(applicationContext, JarvisFloatingLiveService::class.java).apply {
                     action = JarvisFloatingLiveService.ACTION_RUN_GOAL
@@ -627,28 +796,28 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun startScreenShareLive(): Boolean {
-            val ovlOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this@MainActivity)
-            if (!ovlOk) {
-                pendingLiveAfterOverlay = true
-                mainHandler.post {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Allow 'Display over other apps' so JARVIS can share-screen & guide over any app!",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    openOverlayPermission()
-                }
-                return false
-            }
             mainHandler.post {
-                if (!hasMicPermission()) ensureRuntimePermissions()
-                val alreadyOn = JarvisFloatingLiveService.isScreenShareActive && JarvisFloatingLiveService.isRunning
-                JarvisFloatingLiveService.start(
-                    this@MainActivity,
-                    autoListen = true,
-                    screenShare = !alreadyOn,
-                )
-                mainHandler.postDelayed({ pushNativeStatusToWeb() }, 250L)
+                if (JarvisScreenProjectionService.isActive) {
+                    JarvisScreenProjectionService.stop(this@MainActivity)
+                    if (JarvisFloatingLiveService.isRunning) {
+                        val i = Intent(applicationContext, JarvisFloatingLiveService::class.java).apply {
+                            action = JarvisFloatingLiveService.ACTION_TOGGLE_SCREEN_SHARE
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i) else startService(i)
+                    }
+                    mainHandler.postDelayed({ pushNativeStatusToWeb() }, 200L)
+                    return@post
+                }
+                pendingOrbScreenShareAfterPerm = (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this@MainActivity))
+                if (JarvisScreenProjectionService.hasCachedPermission()) {
+                    JarvisScreenProjectionService.startFromCache(this@MainActivity)
+                    if (pendingOrbScreenShareAfterPerm) {
+                        JarvisFloatingLiveService.start(this@MainActivity, autoListen = true, screenShare = true)
+                    }
+                    mainHandler.postDelayed({ pushNativeStatusToWeb() }, 250L)
+                } else {
+                    requestNativeScreenShare()
+                }
             }
             return true
         }
@@ -676,7 +845,14 @@ class MainActivity : AppCompatActivity() {
                     return@post
                 }
                 runCatching { tts?.stop() }
+                isSpeakingTts = false
                 JarvisWakeService.setUiMicBusy(true)
+
+                // Fast native direct-audio AEC loop (~1.0s to Gemini, zero STT hop, instant any-speech barge-in!)
+                if (ensureDirectAudioLoop()) {
+                    return@post
+                }
+
                 runCatching {
                     uiRecognizer?.cancel()
                     uiRecognizer?.destroy()
@@ -684,47 +860,7 @@ class MainActivity : AppCompatActivity() {
                 uiRecognizer = null
 
                 mainHandler.postDelayed({
-                    if (!SpeechRecognizer.isRecognitionAvailable(this@MainActivity)) {
-                        webView.evaluateJavascript("window.__jarvisVoiceError(0);", null)
-                        return@postDelayed
-                    }
-                    val rec = SpeechRecognizer.createSpeechRecognizer(this@MainActivity)
-                    uiRecognizer = rec
-                    rec.setRecognitionListener(object : RecognitionListener {
-                        override fun onReadyForSpeech(params: Bundle?) {}
-                        override fun onBeginningOfSpeech() {}
-                        override fun onRmsChanged(rmsdB: Float) {}
-                        override fun onBufferReceived(buffer: ByteArray?) {}
-                        override fun onEndOfSpeech() {}
-                        override fun onError(error: Int) {
-                            webView.evaluateJavascript("window.__jarvisVoiceError($error);", null)
-                        }
-
-                        override fun onResults(results: Bundle?) {
-                            val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
-                            webView.evaluateJavascript("window.__jarvisVoiceResult(${JSONObject.quote(spoken)});", null)
-                        }
-
-                        override fun onPartialResults(partialResults: Bundle?) {
-                            val part = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                            if (!part.isNullOrBlank()) {
-                                webView.evaluateJavascript("window.__jarvisVoicePartial(${JSONObject.quote(part)});", null)
-                            }
-                        }
-
-                        override fun onEvent(eventType: Int, params: Bundle?) {}
-                    })
-                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang.ifBlank { "en-IN" })
-                        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-                    }
-                    runCatching { rec.startListening(intent) }.onFailure {
-                        webView.evaluateJavascript("window.__jarvisVoiceError(8);", null)
-                    }
+                    startVoiceInputFallback(lang)
                 }, 160L)
             }
         }
@@ -735,7 +871,7 @@ class MainActivity : AppCompatActivity() {
                 isSpeakingTts = false
                 stopBargeInListener()
                 runCatching { tts?.stop() }
-                JarvisWakeService.setUiMicBusy(false)
+                JarvisWakeService.setUiMicBusy(directAudioEngine?.isRunning == true || JarvisFloatingLiveService.isRunning)
             }
         }
 

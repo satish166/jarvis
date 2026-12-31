@@ -145,14 +145,24 @@ def plan_whatsapp_message(recipient: str, message: str) -> MobileActionPlan:
     clean_msg = message.strip()
     steps = [
         MobileActionStep("launch_app", {"package": "com.whatsapp", "app_name": "WhatsApp"}),
-        MobileActionStep("wait_ms", {"ms": 1200}),
-        MobileActionStep("find_click", {"queries": ["Search", "Search…", "com.whatsapp:id/menuitem_search"]}),
-        MobileActionStep("wait_ms", {"ms": 500}),
-        MobileActionStep("find_input", {"queries": ["Search…", "Search", "Type a name or number"], "text": clean_recip}),
-        MobileActionStep("wait_ms", {"ms": 900}),
+        MobileActionStep("wait_ms", {"ms": 1400}),
+        MobileActionStep(
+            "find_click_optional",
+            {"queries": ["Ask Meta AI or Search", "Search…", "Search", "com.whatsapp:id/menuitem_search", "com.whatsapp:id/search_bar_text"], "partial": True},
+        ),
+        MobileActionStep("wait_ms", {"ms": 650}),
+        MobileActionStep(
+            "find_input",
+            {
+                "queries": ["Search…", "Ask Meta AI or Search", "Search", "Type a name or number", "com.whatsapp:id/search_src_text"],
+                "text": clean_recip,
+                "fallback_any_editable": True,
+            },
+        ),
+        MobileActionStep("wait_ms", {"ms": 1100}),
         MobileActionStep("find_click", {"queries": [clean_recip], "partial": True, "skip_first_match_if_search_box": True}),
-        MobileActionStep("wait_ms", {"ms": 600}),
-        MobileActionStep("find_input", {"queries": ["Message", "Type a message", "com.whatsapp:id/entry"], "text": clean_msg}),
+        MobileActionStep("wait_ms", {"ms": 650}),
+        MobileActionStep("find_input", {"queries": ["Message", "Type a message", "com.whatsapp:id/entry"], "text": clean_msg, "fallback_any_editable": True}),
         MobileActionStep("wait_ms", {"ms": 300}),
         MobileActionStep("find_click", {"queries": ["Send", "com.whatsapp:id/send"]}),
     ]
@@ -166,6 +176,41 @@ def plan_whatsapp_message(recipient: str, message: str) -> MobileActionPlan:
         target=clean_recip,
         payload_text=clean_msg,
         requires_confirmation=True,
+        steps=steps,
+    )
+
+
+def plan_whatsapp_open_chat(recipient: str) -> MobileActionPlan:
+    """Create immediate live plan to open WhatsApp and navigate right into a contact's chat."""
+    clean_recip = recipient.strip()
+    steps = [
+        MobileActionStep("launch_app", {"package": "com.whatsapp", "app_name": "WhatsApp"}),
+        MobileActionStep("wait_ms", {"ms": 1400}),
+        MobileActionStep(
+            "find_click_optional",
+            {"queries": ["Ask Meta AI or Search", "Search…", "Search", "com.whatsapp:id/menuitem_search", "com.whatsapp:id/search_bar_text"], "partial": True},
+        ),
+        MobileActionStep("wait_ms", {"ms": 650}),
+        MobileActionStep(
+            "find_input",
+            {
+                "queries": ["Search…", "Ask Meta AI or Search", "Search", "Type a name or number", "com.whatsapp:id/search_src_text"],
+                "text": clean_recip,
+                "fallback_any_editable": True,
+            },
+        ),
+        MobileActionStep("wait_ms", {"ms": 1100}),
+        MobileActionStep("find_click", {"queries": [clean_recip], "partial": True, "skip_first_match_if_search_box": True}),
+    ]
+    return MobileActionPlan(
+        action_id=make_plan_id(),
+        action_type="whatsapp_open_chat",
+        app_name="WhatsApp",
+        package_name="com.whatsapp",
+        title=f"Open {clean_recip} Chat",
+        summary=f"Open WhatsApp and jump straight into {clean_recip}'s chat",
+        target=clean_recip,
+        requires_confirmation=False,
         steps=steps,
     )
 
@@ -520,6 +565,32 @@ def parse_mobile_command(raw_text: str) -> MobileRouteResult:
                     plan=plan,
                 )
 
+    # 1b. Open specific WhatsApp chat immediately right in front of user
+    wa_open_chat_patterns = [
+        r"^whatsapp\s+(?:par|pe|pr|me|mein)\s*(.+?)\s+(?:ki|ka|ke)\s+chat\s*(?:open\s*karo|open\s*krdo|open\s*kar\s*do|open|kholo|khol\s*do|khol|dikhao)$",
+        r"^whatsapp\s+(?:par|pe|pr|me|mein)\s+(?:open|kholo|khol|search|show|find)\s+(.+?)(?:\s+(?:ki|ka|ke)?\s*chat)?$",
+        r"^(?:open|show|search)\s+(.+?)(?:'s)?\s+(?:whatsapp\s+)?chat(?:\s+(?:on|in)\s+whatsapp)?$",
+        r"^(.+?)\s+(?:ki|ka|ke)\s+(?:whatsapp\s+)?chat\s*(?:open\s*karo|open\s*krdo|open\s*kar\s*do|open|kholo|khol\s*do|khol|dikhao)(?:\s+(?:whatsapp\s+(?:par|pe|pr|me|mein)|on\s+whatsapp))?$",
+        r"^whatsapp\s+(?:par|pe|pr|me|mein)\s+(.+?)\s+(?:ko\s+)?(?:open\s*(?:karo|krdo|kar\s*do)?|kholo|khol\s*do|khol)$",
+    ]
+    for pat in wa_open_chat_patterns:
+        m = re.match(pat, cleaned_orig, flags=re.IGNORECASE)
+        if m:
+            recip = re.sub(
+                r"\b(?:whatsapp|chat|ka|ki|ke|on|in|open|karo|krdo|kar|do|kholo|khol)\b",
+                " ",
+                m.group(1).strip(" '\""),
+                flags=re.I,
+            )
+            recip = re.sub(r"\s+", " ", recip).strip()
+            if recip and recip.lower() not in ("whatsapp", "app", "chat", "chats", "ko", "par", "pe", "pr"):
+                plan = plan_whatsapp_open_chat(recip)
+                return MobileRouteResult(
+                    handled=True,
+                    reply=f"Opening {plan.target}'s WhatsApp chat right in front of you, Sir. Next tell me what to type or say 'scroll'!",
+                    plan=plan,
+                )
+
     # 2. Instagram comment patterns
     ig_comment_patterns = [
         r"^(?:instagram|insta)\s+(?:par|pe|pr|me|mein)?\s*(?:post|reel|photo|video)?\s*(?:par|pe|pr)?\s*comment\s*(?:kar\s*do|kr\s*do|krdo|karo|kro|krow|karna\s+hai)?(?:\s+(?:ki|ke)\b|\s*[:\-])?\s*(.+)$",
@@ -726,6 +797,13 @@ def build_mobile_tools(plan_sink: list[MobileActionPlan]) -> list[BaseTool]:
         return f"Staged WhatsApp confirmation card for {plan.target}: '{plan.payload_text}'. Ask the user to tap Confirm."
 
     @tool
+    def phone_whatsapp_open_chat_tool(contact_name: str) -> str:
+        """Open WhatsApp live on the user's phone, search the contact, and open their chat screen right in front of the user (no confirmation gate)."""
+        plan = plan_whatsapp_open_chat(contact_name)
+        plan_sink.append(plan)
+        return f"Opening {plan.target}'s WhatsApp chat live on screen."
+
+    @tool
     def phone_instagram_action_tool(action: str, text_content: str, target_hint: str = "") -> str:
         """Stage an Instagram action on the phone: action must be 'comment' or 'post', with the exact comment/caption text (1-tap confirmation required)."""
         act = action.strip().lower()
@@ -749,10 +827,28 @@ def build_mobile_tools(plan_sink: list[MobileActionPlan]) -> list[BaseTool]:
 
     @tool
     def phone_ui_control_tool(action: str, element_text: str = "") -> str:
-        """Control the active phone screen immediately: action in ('tap', 'type', 'scroll_down', 'scroll_up', 'back', 'home', 'read_screen', 'notifications')."""
+        """Control the active phone screen immediately (works inside CapCut, Instagram, WhatsApp & any app): action in ('tap', 'type', 'scroll_down', 'scroll_up', 'scroll_left', 'scroll_right', 'back', 'home', 'read_screen', 'notifications', 'tap_first_media', 'screenshot', 'click_photo')."""
         plan = plan_ui_navigation(action, element_text)
         plan_sink.append(plan)
         return f"Queued phone UI action: {plan.summary}."
+
+    @tool
+    def phone_run_goal_tool(goal: str) -> str:
+        """Execute a multi-step live task directly inside an open Android app such as CapCut (e.g. 'CapCut me new project bana ke video add aur filter lagao')."""
+        plan = MobileActionPlan(
+            action_id=make_plan_id(),
+            action_type="run_goal",
+            app_name="CapCut / Android",
+            package_name="com.lemon.lvoverseas",
+            title="Live Autonomous Goal",
+            summary=goal.strip(),
+            target=goal.strip(),
+            payload_text=goal.strip(),
+            requires_confirmation=False,
+            steps=[],
+        )
+        plan_sink.append(plan)
+        return f"Queued live phone goal agent: {goal.strip()}."
 
     @tool
     def phone_call_tool(contact_or_number: str) -> str:
@@ -763,9 +859,11 @@ def build_mobile_tools(plan_sink: list[MobileActionPlan]) -> list[BaseTool]:
 
     return [
         phone_open_app_tool,
+        phone_whatsapp_open_chat_tool,
         phone_whatsapp_message_tool,
         phone_instagram_action_tool,
         phone_linkedin_action_tool,
         phone_ui_control_tool,
+        phone_run_goal_tool,
         phone_call_tool,
     ]

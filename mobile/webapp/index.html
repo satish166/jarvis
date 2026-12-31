@@ -124,16 +124,24 @@
                 <input id="ref-video-input" type="file" accept="video/*" class="hidden-file" />
               </label>
               <label class="drop-tile" for="target-video-input">
-                <span class="drop-tag">2. YOUR RAW CLIPS (4–5+)</span>
-                <span class="drop-name" id="target-file-label">Pick Multiple Videos…</span>
-                <input id="target-video-input" type="file" accept="video/*" multiple class="hidden-file" />
+                <span class="drop-tag">2. UPLOAD VIDEO (SINGLE)</span>
+                <span class="drop-name" id="target-file-label">Pick 1 Video…</span>
+                <input id="target-video-input" type="file" accept="video/*" class="hidden-file" />
               </label>
             </div>
 
             <div class="studio-meta-bar">
-              <span id="target-batch-count" class="muted tiny">0 raw clips queued</span>
-              <button id="clear-batch-btn" class="mini-link-btn hidden" type="button">Clear Clips</button>
+              <span id="target-batch-count" class="muted tiny">0 clips uploaded</span>
+              <div class="studio-meta-actions">
+                <label class="plus-upload-btn" for="target-add-input" title="Add another video clip">
+                  <span>+ Add Video</span>
+                  <input id="target-add-input" type="file" accept="video/*" class="hidden-file" />
+                </label>
+                <button id="clear-batch-btn" class="mini-link-btn hidden" type="button">Clear</button>
+              </div>
             </div>
+
+            <div id="queued-clips-list" class="queued-clips hidden"></div>
 
             <label class="switch-row">
               <span>Use Reference Video's Audio Track</span>

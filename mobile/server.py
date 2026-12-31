@@ -77,16 +77,16 @@ DEFAULT_PAIRING_PATH = DATA_DIR / "mobile_pairing.json"
 
 MOBILE_SYSTEM_NOTE = (
     "You are currently chatting with the user through their J.A.R.V.I.S Mobile Companion. "
-    "You have optional phone automation tools (`phone_open_app_tool`, `phone_whatsapp_message_tool`, "
-    "`phone_instagram_action_tool`, `phone_linkedin_action_tool`, `phone_ui_control_tool`, `phone_call_tool`) "
-    "for WhatsApp, Instagram, LinkedIn, Phone, YouTube, Settings, and other Android apps.\n"
+    "You have optional phone automation tools (`phone_open_app_tool`, `phone_whatsapp_open_chat_tool`, "
+    "`phone_whatsapp_message_tool`, `phone_instagram_action_tool`, `phone_linkedin_action_tool`, "
+    "`phone_ui_control_tool`, `phone_run_goal_tool`, `phone_call_tool`) "
+    "for WhatsApp, CapCut, Instagram, LinkedIn, Phone, YouTube, Settings, and other Android apps.\n"
     "Rules:\n"
     "- For normal conversation, greetings (e.g., 'kaise', 'kaise ho', 'hi', 'kya scene'), jokes, advice, or general Q&A, "
     "chat naturally and warmly like a close friend — do NOT call phone tools and do NOT dump PC stats or feature menus.\n"
-    "- ONLY call `phone_*_tool` when the user actually asks you to open an app, send a WhatsApp message, comment/post on Instagram, "
-    "post/update profile on LinkedIn, call someone, or scroll/tap/read the phone screen.\n"
-    "- External messages/posts/comments/calls automatically stage a 1-tap Confirmation Card for the user — tell them briefly "
-    "that the preview card is ready on screen to tap Confirm."
+    "- When user wants to open someone's WhatsApp chat without sending yet (e.g. 'Rahul ki chat open karo'), call `phone_whatsapp_open_chat_tool` immediately.\n"
+    "- When user wants multi-step live CapCut or in-app editing in front of them, call `phone_run_goal_tool`.\n"
+    "- ONLY call sending/posting `phone_*_tool` when user asks to send/post/comment/call — those stage a confirmation preview first."
 )
 
 
@@ -404,7 +404,10 @@ class PhoneAgentCoordinator:
                 )
                 return False, msg
 
-            ok, msg, nodes = self._dispatch_over_android_ws(target_session, plan)
+            if plan.action_type == "run_goal":
+                ok, msg, nodes = self._dispatch_goal_over_android_ws(target_session, plan.payload_text or plan.summary)
+            else:
+                ok, msg, nodes = self._dispatch_over_android_ws(target_session, plan)
             if nodes:
                 with self._lock:
                     self._latest_screen_nodes = nodes
@@ -472,6 +475,36 @@ class PhoneAgentCoordinator:
             return ok, msg, nodes
         except Exception as exc:
             return False, f"Android execution timeout/error: {exc}", []
+
+    def _dispatch_goal_over_android_ws(
+        self,
+        session: AndroidCompanionSession,
+        goal: str,
+        timeout: float = 40.0,
+    ) -> tuple[bool, str, list[dict[str, Any]]]:
+        loop = self._ws_loop
+        ws = session.ws
+        if loop is None or ws is None:
+            return False, "Android WebSocket disconnected", []
+        rpc_id = f"goal_{secrets.token_hex(4)}"
+        packet = json.dumps({"type": "run_goal", "action_id": rpc_id, "goal": goal})
+
+        async def _send_goal() -> dict[str, Any]:
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            self._pending_rpc[rpc_id] = fut
+            try:
+                await ws.send(packet)
+                return await asyncio.wait_for(fut, timeout=timeout)
+            finally:
+                self._pending_rpc.pop(rpc_id, None)
+
+        try:
+            res = asyncio.run_coroutine_threadsafe(_send_goal(), loop).result(timeout=timeout + 2.0)
+            ok = bool(res.get("ok", False))
+            msg = str(res.get("message") or ("Live goal completed" if ok else "Goal failed"))
+            return ok, msg, list(res.get("nodes") or [])
+        except Exception as exc:
+            return False, f"Android goal error: {exc}", []
 
     def confirm_action(
         self,
@@ -1129,8 +1162,9 @@ class JarvisMobileServer:
             "- \"tap_shutter\" (click camera shutter button)\n"
             "- \"type_text\" (set `text` to type into visible/focused input)\n"
             "- \"scroll\" (set `direction` to down|up|left|right)\n"
-            "- \"wait_ms\" (set integer `ms` up to 2000)\n"
-            "- \"done\" (goal complete or hand off to user — explain briefly in `say`)\n\n"
+            "- \"wait_ms\" (set integer `ms` up to 2000 — use when splash screen or popup is loading and nodes < 3)\n"
+            "- \"done\" (ONLY after requested UI steps or editor timeline are ready — explain briefly in `say`)\n\n"
+            "CapCut guidance: if splash is loading (nodes < 3), wait_ms(1200). If an ad/permission/dialog popup appears (Skip, Close, Not now, Agree, Allow), dismiss it via tap_label. If on Templates/AI tab and New project is absent, tap_label 'Edit'. Then tap 'New project' -> tap_first_media -> tap 'Add' -> open 'Filters'/'Split'/'Auto captions'.\n\n"
             "JSON schema: {\"op\": \"...\", \"target\": \"\", \"text\": \"\", \"app\": \"\", \"direction\": \"\", \"x\": 0, \"y\": 0, \"ms\": 800, \"say\": \"short progress phrase\"}"
         )
 
@@ -1164,9 +1198,19 @@ class JarvisMobileServer:
         labels = [n["label"] for n in node_summary if n.get("label")]
         if "capcut" in goal_low and "lvoverseas" not in active_app.lower() and step_index == 0:
             return {"ok": True, "op": "launch_app", "app": "CapCut", "say": "Opening CapCut in front of you."}
+        for dismiss in ("Agree and continue", "Agree", "While using the app", "Allow", "Not now", "Maybe later", "Skip", "No thanks", "Got it"):
+            if any(lbl.lower() == dismiss.lower() for lbl in labels):
+                return {"ok": True, "op": "tap_label", "target": dismiss, "say": f"Dismissing {dismiss} popup..."}
+        if "capcut" in goal_low and not any("new project" in lbl.lower() for lbl in labels):
+            if any(lbl.lower() == "edit" for lbl in labels) and not any(lbl.lower() in ("split", "add", "add (1)", "videos") for lbl in labels):
+                return {"ok": True, "op": "tap_label", "target": "Edit", "say": "Switching to CapCut Edit tab..."}
         for cand in ("New project", "Add (1)", "Add", "Split", "Filters", "Adjust", "Auto captions"):
             if any(lbl.lower() == cand.lower() for lbl in labels):
                 return {"ok": True, "op": "tap_label", "target": cand, "say": f"Tapping {cand}."}
+        if any(lbl.lower() in ("videos", "photos", "recents", "albums") for lbl in labels):
+            return {"ok": True, "op": "tap_first_media", "say": "Selecting top video clip from gallery..."}
+        if len(labels) < 3 and step_index < 3:
+            return {"ok": True, "op": "wait_ms", "ms": 1200, "say": "Waiting for screen to finish loading..."}
         return {"ok": True, "op": "done", "say": "Ready on screen for your next instruction."}
 
     def lan_url(self) -> str:
@@ -1754,6 +1798,15 @@ class JarvisMobileServer:
                     with self.coordinator._lock:
                         self.coordinator._latest_screen_nodes = nodes
                     self.coordinator._broadcast("screen_nodes", {"nodes": nodes[:40]})
+                elif mtype == "screen_frame":
+                    img = str(msg.get("image_b64") or "")
+                    if img:
+                        with self.coordinator._lock:
+                            self.coordinator._latest_screen_image_b64 = img
+                        self.coordinator._broadcast(
+                            "screen_frame",
+                            {"image_b64": img, "active_app": str(msg.get("active_app") or "Android Screen")},
+                        )
                 elif mtype in ("execution_result", "capture_screen_result"):
                     aid = str(msg.get("action_id") or "")
                     fut = self.coordinator._pending_rpc.get(aid)

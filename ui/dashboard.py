@@ -99,6 +99,7 @@ class _DirectAudioWorker(QObject):
         history: list[ConversationTurn],
         runtime_context: str,
         cancel_event: threading.Event,
+        screen_image_b64: str = "",
     ) -> None:
         super().__init__()
         self._ai_manager = ai_manager
@@ -107,6 +108,7 @@ class _DirectAudioWorker(QObject):
         self._history = history
         self._runtime_context = runtime_context
         self._cancel_event = cancel_event
+        self._screen_image_b64 = screen_image_b64
 
     def run(self) -> None:
         buf = io.BytesIO()
@@ -120,6 +122,7 @@ class _DirectAudioWorker(QObject):
             mime_type="audio/wav",
             history=self._history,
             runtime_context=self._runtime_context,
+            screen_image_b64=self._screen_image_b64,
             cancel_event=self._cancel_event,
         )
         self.finished_audio.emit(res, self._pcm_bytes, self._sample_rate)
@@ -337,6 +340,7 @@ class JarvisDashboard(QMainWindow):
         self._pre_combat_accent = settings.hud_accent if settings.hud_accent != "combat_red" else "cyan"
         self._palette = get_palette(self._pre_combat_accent if settings.hud_accent == "combat_red" else settings.hud_accent)
         self._paused = False
+        self._desktop_screen_share = False
         self._command_history: list[str] = []
         self._mic_muted = False
         self._last_tick = time.monotonic()
@@ -751,6 +755,11 @@ class JarvisDashboard(QMainWindow):
 
         history = self._memory.get_window_turns()
         runtime_ctx = self._build_runtime_context()
+        screen_b64 = ""
+        if self._desktop_screen_share:
+            from automation.system_control import capture_screen_jpeg_b64
+
+            screen_b64 = capture_screen_jpeg_b64()
         self._ai_cancel_event = threading.Event()
         self._center_panel.set_busy(True)
         self._center_panel.set_state(AssistantState.THINKING)
@@ -764,6 +773,7 @@ class JarvisDashboard(QMainWindow):
             history,
             runtime_ctx,
             self._ai_cancel_event,
+            screen_image_b64=screen_b64,
         )
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -1313,6 +1323,37 @@ class JarvisDashboard(QMainWindow):
             else:
                 self._center_panel.add_message("JARVIS", "Valid views: command, vision, system, hardware.")
         else:
+            if any(k in lower for k in ("screen share band", "stop screen share", "screen share off")):
+                self._desktop_screen_share = False
+                msg = "Desktop Screen Share OFF kar diya hai."
+                self._center_panel.add_message("JARVIS", msg, meta_suffix="SCREEN")
+                if self._settings.auto_speak_responses and self._voice_manager.has_real_speaker():
+                    self._voice_manager.enqueue_speech(msg)
+                return
+            if any(k in lower for k in ("screen share", "screen dekho", "mere screen", "screen pe kya", "screen par kya", "analyze screen")):
+                from automation.system_control import capture_screen_jpeg_b64
+
+                self._desktop_screen_share = True
+                scr_b64 = capture_screen_jpeg_b64()
+                if self._mobile_server is not None:
+                    res = self._mobile_server.analyze_screen_share(
+                        question=text,
+                        image_b64=scr_b64,
+                        active_app="Ubuntu Desktop",
+                        nodes=[],
+                    )
+                    reply = str(res.get("suggestion") or "Desktop screen share ON hai!")
+                else:
+                    reply = "Desktop Screen Share ON hai! Ab aap screen ke baare me kuch bhi pooch sakte ho."
+                self._memory.add_user_message(text)
+                self._memory.add_assistant_message(reply, provider="gemini-vision", model="screen")
+                self._center_panel.add_message("JARVIS", reply, meta_suffix="SCREEN SHARE")
+                if self._settings.auto_speak_responses and self._voice_manager.has_real_speaker():
+                    self._voice_manager.enqueue_speech(reply)
+                elif not self._voice_manager.is_speaking():
+                    self._voice_manager.resume_continuous_listening()
+                return
+
             decision = self._assistant.route_command(text, snapshot=self._last_snapshot)
             if decision.handled:
                 if decision.ui_action == "ai_prompt":
@@ -1364,7 +1405,10 @@ class JarvisDashboard(QMainWindow):
                 else:
                     self._dispatch_ai_query(text)
 
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+    def _shutdown_subsystems(self) -> None:
+        if getattr(self, "_subsystems_stopped", False):
+            return
+        self._subsystems_stopped = True
         self._telemetry_timer.stop()
         self._anim_timer.stop()
         if self._ai_cancel_event is not None:
@@ -1377,6 +1421,13 @@ class JarvisDashboard(QMainWindow):
         self._voice_manager.shutdown()
         if self._mobile_server is not None:
             self._mobile_server.stop()
+
+    def close(self) -> bool:
+        self._shutdown_subsystems()
+        return super().close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._shutdown_subsystems()
         super().closeEvent(event)
 
     def toggle_fullscreen(self) -> None:
