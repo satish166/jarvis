@@ -203,3 +203,63 @@ def test_real_piper_tts_to_faster_whisper_stt_roundtrip(tmp_path: Path) -> None:
     assert res.text
     lower = res.text.lower()
     assert "jarvis" in lower or "morning" in lower or "online" in lower
+
+
+def test_suno_jarvis_barge_in_interrupts_speech_and_continues_conversation(
+    qt_app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saying 'Suno Jarvis' while speaking cuts off TTS, enables continuous voice, and runs trailing commands."""
+    from voice.wake_word import match_wake_phrase
+
+    del qt_app
+    # Standby mode ignores casual 'ruko'/'stop', while barge-in mode triggers immediately
+    assert match_wake_phrase("ruko", allow_barge_in_stops=False)[0] is None
+    assert match_wake_phrase("ruko", allow_barge_in_stops=True)[0] == "ruko"
+    hit, tail = match_wake_phrase("Suno Jarvis what time is it", allow_barge_in_stops=True)
+    assert hit == "suno jarvis" and tail == "what time is it"
+
+    monkeypatch.setattr(settings_mod, "CONFIG_JSON_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(settings_mod, "CONVERSATIONS_DIR", tmp_path / "conversations")
+    monkeypatch.setattr(settings_mod, "ENV_PATH", tmp_path / ".env")
+    cfg = settings_mod.JarvisSettings(
+        ai_provider="ollama",
+        wake_word_enabled=False,
+        continuous_voice=True,
+        auto_speak_responses=False,
+        mobile_bridge_enabled=False,
+    )
+    hw = HardwareProfile(
+        os_name="Ubuntu 24.04",
+        kernel="7.0",
+        architecture="x86_64",
+        hostname="test-box",
+        cpu_model="i5-9400F",
+        cpu_cores_physical=6,
+        cpu_cores_logical=6,
+        ram_total_gb=15.6,
+        gpu_name="None",
+        has_cuda=False,
+        compute_mode="CPU Mode",
+        has_battery=False,
+        battery_note="AC Power",
+        display_session="WAYLAND",
+        screen_resolution="1920x1080",
+        cameras=[],
+        audio_inputs=["System Default"],
+        audio_outputs=["System Default"],
+        ollama_installed=False,
+        ollama_running=False,
+        ollama_models=[],
+    )
+    dash = JarvisDashboard(settings=cfg, hardware=hw)
+    stopped: list[bool] = []
+    monkeypatch.setattr(dash, "_stop_generation", lambda: stopped.append(True))
+    dash._voice_manager._speaking = True
+
+    dash._on_wake_phrase_triggered("suno jarvis", 0.92, "what time is it")
+    QApplication.processEvents()
+
+    assert stopped == [True]
+    assert dash._voice_manager.is_voice_session_active() is True
+    assert any("current time" in t.content.lower() for t in dash._memory.turns if t.role == "assistant")
+    dash.close()

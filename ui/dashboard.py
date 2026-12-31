@@ -545,7 +545,13 @@ class JarvisDashboard(QMainWindow):
         self._vision_lab.set_air_mouse_active(active, detail)
 
     def _sync_wake_word_listener(self) -> None:
-        should_listen_wake = (
+        speaking_barge_in = (
+            self._voice_manager.is_speaking()
+            and not self._mic_muted
+            and not self._paused
+            and self._voice_manager.has_real_microphone()
+        )
+        should_listen_wake = speaking_barge_in or (
             self._settings.wake_word_enabled
             and not self._mic_muted
             and not self._paused
@@ -555,6 +561,7 @@ class JarvisDashboard(QMainWindow):
             and not self._voice_manager.is_speaking()
             and not self._voice_manager.is_voice_session_active()
         )
+        self._wake_listener.set_barge_in_mode(speaking_barge_in)
         if should_listen_wake and not self._wake_listener.is_active():
             self._wake_listener.set_microphone_device(self._settings.microphone_device)
             self._wake_listener.set_wake_phrases(self._settings.wake_phrases)
@@ -563,10 +570,20 @@ class JarvisDashboard(QMainWindow):
             self._wake_listener.stop()
 
     def _on_wake_phrase_triggered(self, wake_word: str, score: float, trailing_cmd: str) -> None:
-        self._right_panel.push_activity("OK", f"Wake phrase '{wake_word}' detected ({score:.2f})")
-        if trailing_cmd:
+        was_busy = self._voice_manager.is_speaking() or (
+            self._ai_thread is not None and self._ai_thread.isRunning()
+        )
+        if was_busy:
+            self._stop_generation()
+            self._right_panel.push_activity("WARN", f"Voice barge-in '{wake_word}' interrupted response")
+        else:
+            self._right_panel.push_activity("OK", f"Wake phrase '{wake_word}' detected ({score:.2f})")
+
+        self._voice_manager.set_voice_session_active(self._settings.continuous_voice)
+        clean_tail = trailing_cmd.strip(" ,.!?:;-")
+        if clean_tail and clean_tail.lower() not in ("ruko", "stop", "ruk", "chup", "band karo", "bas karo"):
             self.bring_to_front_and_listen(start_mic=False)
-            self._handle_command(trailing_cmd)
+            self._handle_command(clean_tail)
         else:
             self.bring_to_front_and_listen(start_mic=True)
 
@@ -641,9 +658,12 @@ class JarvisDashboard(QMainWindow):
         self.activateWindow()
         self._center_panel._input.setFocus()
         if start_mic and not self._mic_muted and not self._paused and self._voice_manager.has_real_microphone():
+            self._voice_manager.set_voice_session_active(self._settings.continuous_voice)
             if not self._voice_manager.is_listening() and not self._voice_manager.is_speaking():
                 self._wake_listener.stop()
                 self._voice_manager.start_listening()
+        elif self._settings.continuous_voice and not self._mic_muted and not self._paused:
+            self._voice_manager.set_voice_session_active(True)
 
     def _on_voice_listening_changed(self, listening: bool) -> None:
         if listening:
@@ -661,11 +681,10 @@ class JarvisDashboard(QMainWindow):
 
     def _on_voice_speaking_changed(self, speaking: bool) -> None:
         if speaking:
-            self._wake_listener.stop()
             self._center_panel.set_state(AssistantState.SPEAKING)
         elif not self._voice_manager.is_listening():
             self._center_panel.set_state(AssistantState.MUTED if self._mic_muted else AssistantState.IDLE)
-            self._sync_wake_word_listener()
+        self._sync_wake_word_listener()
         self._sync_voice_status_ui()
 
     def _on_voice_transcript(self, text: str, lang: str) -> None:
@@ -835,8 +854,16 @@ class JarvisDashboard(QMainWindow):
         self._vision_lab.set_air_mouse_active(self._gesture_ctrl.is_air_mouse_enabled(), msg)
 
     def _on_voice_pill_clicked(self) -> None:
-        if self._ai_thread is not None and self._ai_thread.isRunning():
+        was_speaking = self._voice_manager.is_speaking()
+        if (self._ai_thread is not None and self._ai_thread.isRunning()) or was_speaking:
             self._stop_generation()
+            if was_speaking and not self._mic_muted and self._voice_manager.has_real_microphone():
+                self._wake_listener.stop()
+                self._voice_manager.set_voice_session_active(self._settings.continuous_voice)
+                self._voice_manager.start_listening()
+            self._sync_wake_word_listener()
+            self._sync_voice_status_ui()
+            return
         self._wake_listener.stop()
         self._voice_manager.toggle_voice_session()
         self._sync_wake_word_listener()
@@ -1089,6 +1116,8 @@ class JarvisDashboard(QMainWindow):
             trailing = self._sentence_acc.flush()
             if trailing:
                 self._voice_manager.enqueue_speech(trailing)
+        if not self._voice_manager.is_speaking():
+            self._voice_manager.resume_continuous_listening()
 
     def _handle_command(self, text: str) -> None:
         self._center_panel.add_message("USER", text, is_user=True)
@@ -1183,6 +1212,8 @@ class JarvisDashboard(QMainWindow):
                 self._right_panel.push_activity("OK", decision.reply.splitlines()[0][:55])
                 if self._settings.auto_speak_responses and self._voice_manager.has_real_speaker():
                     self._voice_manager.enqueue_speech(decision.reply)
+                if not self._voice_manager.is_speaking():
+                    self._voice_manager.resume_continuous_listening()
             else:
                 # Allow spoken hands-free confirmation or mobile WhatsApp/Insta/LinkedIn commands from Desktop mic too
                 pending_mob = bool(self._mobile_coordinator.bridge_status().get("pending_actions"))
@@ -1198,6 +1229,8 @@ class JarvisDashboard(QMainWindow):
                     self._right_panel.push_activity("OK", mob_reply.splitlines()[0][:55])
                     if self._settings.auto_speak_responses and self._voice_manager.has_real_speaker():
                         self._voice_manager.enqueue_speech(mob_reply)
+                    if not self._voice_manager.is_speaking():
+                        self._voice_manager.resume_continuous_listening()
                 else:
                     self._dispatch_ai_query(text)
 

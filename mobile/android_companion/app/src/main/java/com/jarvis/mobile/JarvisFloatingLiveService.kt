@@ -120,6 +120,8 @@ class JarvisFloatingLiveService : Service() {
         .build()
 
     private var recognizer: SpeechRecognizer? = null
+    private var bargeInRecognizer: SpeechRecognizer? = null
+    private var isSpeakingTts: Boolean = false
     private var tts: TextToSpeech? = null
     private var ttsReady: Boolean = false
     private var continuousMode: Boolean = false
@@ -502,6 +504,8 @@ class JarvisFloatingLiveService : Service() {
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
+                        isSpeakingTts = false
+                        mainHandler.post { stopBargeInDuringSpeech() }
                         JarvisWakeService.setUiMicBusy(false)
                         if (continuousMode && isRunning) {
                             setOrbUiState("LISTENING")
@@ -513,12 +517,90 @@ class JarvisFloatingLiveService : Service() {
 
                     @Deprecated("Deprecated in API 21")
                     override fun onError(utteranceId: String?) {
+                        isSpeakingTts = false
+                        mainHandler.post { stopBargeInDuringSpeech() }
                         JarvisWakeService.setUiMicBusy(false)
                         setOrbUiState("IDLE")
                     }
                 })
             }
         }
+    }
+
+    private fun stopBargeInDuringSpeech() {
+        runCatching {
+            bargeInRecognizer?.stopListening()
+            bargeInRecognizer?.cancel()
+            bargeInRecognizer?.destroy()
+        }
+        bargeInRecognizer = null
+    }
+
+    private fun startBargeInDuringSpeech() {
+        if (!isRunning || !isSpeakingTts || !SpeechRecognizer.isRecognitionAvailable(this)) return
+        stopBargeInDuringSpeech()
+        mainHandler.postDelayed({
+            if (!isRunning || !isSpeakingTts) return@postDelayed
+            runCatching {
+                val rec = SpeechRecognizer.createSpeechRecognizer(this)
+                bargeInRecognizer = rec
+                val bargeRe = Regex(
+                    "(?:^|\\b)(suno\\s+jarvis|hey\\s+jarvis|ok\\s+jarvis|jarvis\\s+suno|ruko\\s+jarvis|stop\\s+jarvis|band\\s+karo|bas\\s+karo|ruko|jarvis|stop|chup)(?:\\b|$)(.*)",
+                    RegexOption.IGNORE_CASE,
+                )
+                rec.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+                    override fun onError(error: Int) {
+                        if (isSpeakingTts && isRunning && bargeInRecognizer === rec) {
+                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInDuringSpeech() }, 450L)
+                        }
+                    }
+
+                    private fun checkHits(list: List<String>?): Boolean {
+                        if (!isSpeakingTts || list.isNullOrEmpty()) return false
+                        for (txt in list) {
+                            val m = bargeRe.find(txt.trim()) ?: continue
+                            val tail = m.groupValues.getOrNull(2)?.trim(' ', ',', '.', ':', ';', '-').orEmpty()
+                            isSpeakingTts = false
+                            runCatching { tts?.stop() }
+                            stopBargeInDuringSpeech()
+                            continuousMode = true
+                            val pureStop = tail.isBlank() || Regex("^(?:ruko|ruk|stop|chup|band\\s*karo|bas\\s*karo)$", RegexOption.IGNORE_CASE).matches(tail)
+                            if (!pureStop) {
+                                handleVoiceCommand(tail)
+                            } else {
+                                startSingleListen()
+                            }
+                            return true
+                        }
+                        return false
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        checkHits(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        val hit = checkHits(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+                        if (!hit && isSpeakingTts && isRunning && bargeInRecognizer === rec) {
+                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInDuringSpeech() }, 250L)
+                        }
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+                val ri = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                }
+                rec.startListening(ri)
+            }
+        }, 180L)
     }
 
     private fun speak(text: String) {
@@ -532,12 +614,17 @@ class JarvisFloatingLiveService : Service() {
             if (continuousMode) scheduleNextListen(600L) else setOrbUiState("IDLE")
             return
         }
+        stopBargeInDuringSpeech()
         JarvisWakeService.setUiMicBusy(true)
+        isSpeakingTts = true
         val uttId = "jarvis-live-${UUID.randomUUID()}"
         val p = Bundle().apply { putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, uttId) }
         val res = tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, p, uttId)
         if (res != TextToSpeech.SUCCESS) {
+            isSpeakingTts = false
             if (continuousMode) scheduleNextListen(500L) else setOrbUiState("IDLE")
+        } else if (continuousMode) {
+            startBargeInDuringSpeech()
         }
     }
 
@@ -553,6 +640,14 @@ class JarvisFloatingLiveService : Service() {
         val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (!micOk) {
             setOrbUiState("IDLE", "Grant Microphone permission inside JARVIS app first.")
+            return
+        }
+        if (isSpeakingTts) {
+            isSpeakingTts = false
+            runCatching { tts?.stop() }
+            stopBargeInDuringSpeech()
+            continuousMode = true
+            startSingleListen()
             return
         }
         if (continuousMode || isListening) {

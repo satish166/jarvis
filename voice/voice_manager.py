@@ -228,6 +228,23 @@ class VoiceManager(QObject):
     def is_voice_session_active(self) -> bool:
         return self._voice_session_active
 
+    def set_voice_session_active(self, active: bool) -> None:
+        """Enable or disable continuous multi-turn voice listening."""
+        self._voice_session_active = bool(active) and not self._muted
+
+    def resume_continuous_listening(self, delay_ms: int = 260) -> None:
+        """Re-arm mic automatically when a continuous voice session turn completes."""
+        if (
+            self._voice_session_active
+            and not self._muted
+            and not self._listening
+            and not self._speaking
+            and not self._transcribing
+            and self._settings.continuous_voice
+            and self.has_real_microphone()
+        ):
+            QTimer.singleShot(max(50, int(delay_ms)), self.start_listening)
+
     def update_settings(self, settings: JarvisSettings) -> None:
         self._settings = settings
         self._stt.set_model_size(settings.stt_model)

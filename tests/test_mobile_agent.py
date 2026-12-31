@@ -693,3 +693,8 @@ def test_multi_clip_ranking_crop_export_and_screen_share_analyze(tmp_path: Path,
     assert not parse_mobile_command("kaise").handled
     assert not parse_mobile_command("kaise ho").handled
     assert not parse_mobile_command("kaise open").handled
+
+    app_js = (Path(__file__).resolve().parent.parent / "mobile" / "webapp" / "app.js").read_text(encoding="utf-8")
+    assert "startBargeInMonitor" in app_js
+    assert "window.__jarvisBargeIn" in app_js
+    assert "state.liveSession || state.handsFree || needsConfirmFollowUp" in app_js

@@ -26,6 +26,19 @@ WAKEWORD_DIR = DATA_DIR / "models" / "wakeword"
 OWW_RELEASE_BASE = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1"
 FRAME_SAMPLES = 1280  # 80 ms at 16 kHz
 DEFAULT_WAKE_PHRASES: tuple[str, ...] = ("hey jarvis", "suno jarvis", "jarvis suno", "ok jarvis")
+BARGE_IN_STOP_PHRASES: tuple[str, ...] = (
+    "ruko jarvis",
+    "stop jarvis",
+    "jarvis ruko",
+    "jarvis stop",
+    "band karo",
+    "ruk jao",
+    "bas karo",
+    "ruko",
+    "stop",
+    "chup",
+    "jarvis",
+)
 
 _WAKE_PHONETIC_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("सुनो", "suno"),
@@ -33,6 +46,9 @@ _WAKE_PHONETIC_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("जार्विस", "jarvis"),
     ("जार्विश", "jarvis"),
     ("जरविस", "jarvis"),
+    ("रुको", "ruko"),
+    ("बस करो", "bas karo"),
+    ("बंद करो", "band karo"),
     ("jarvish", "jarvis"),
     ("jarves", "jarvis"),
     ("jarvis's", "jarvis"),
@@ -53,8 +69,12 @@ def normalize_wake_text(text: str) -> str:
     return re.sub(r"\s+", " ", norm).strip()
 
 
-def match_wake_phrase(text: str, phrases: Sequence[str] = DEFAULT_WAKE_PHRASES) -> tuple[str | None, str]:
-    """Match configured wake phrases against a transcript and extract any trailing command."""
+def match_wake_phrase(
+    text: str,
+    phrases: Sequence[str] = DEFAULT_WAKE_PHRASES,
+    allow_barge_in_stops: bool = False,
+) -> tuple[str | None, str]:
+    """Match configured wake phrases (and optional barge-in stop words) and extract trailing command."""
     norm_text = normalize_wake_text(text)
     if not norm_text:
         return None, ""
@@ -71,6 +91,13 @@ def match_wake_phrase(text: str, phrases: Sequence[str] = DEFAULT_WAKE_PHRASES) 
         m2 = re.search(r"\bjarvis\b(.*)$", norm_text)
         if m2:
             return "suno jarvis" if "suno" in norm_text else "hey jarvis", m2.group(1).strip()
+
+    if allow_barge_in_stops:
+        for stop_cand in BARGE_IN_STOP_PHRASES:
+            pat = re.compile(rf"(?:^|\b){re.escape(stop_cand)}(?:\b|$)(.*)$")
+            m3 = pat.search(norm_text)
+            if m3:
+                return stop_cand, m3.group(1).strip()
 
     return None, ""
 
@@ -261,6 +288,7 @@ class WakeWordListener(QObject):
         self._stt_engine = stt_engine
         self._wake_phrases = list(wake_phrases) if wake_phrases else list(DEFAULT_WAKE_PHRASES)
         self._phrase_gate = WakePhraseGate()
+        self._barge_in_mode = False
         self._phrase_check_inflight = False
         self._media_devices = QMediaDevices(self)
         self._audio_source: QAudioSource | None = None
@@ -281,6 +309,13 @@ class WakeWordListener(QObject):
 
     def set_stt_engine(self, engine: SpeechToTextEngine | None) -> None:
         self._stt_engine = engine
+
+    def set_barge_in_mode(self, enabled: bool) -> None:
+        """Raise gate threshold slightly & allow quick stop words while JARVIS is speaking."""
+        enabled = bool(enabled)
+        if self._barge_in_mode != enabled:
+            self._barge_in_mode = enabled
+            self._phrase_gate = WakePhraseGate(speech_rms=360.0 if enabled else 260.0)
 
     def _resolve_input_device(self) -> QAudioDevice | None:
         inputs = self._media_devices.audioInputs()
@@ -367,20 +402,21 @@ class WakeWordListener(QObject):
             if clip is not None:
                 self._phrase_check_inflight = True
                 phrases_snap = list(self._wake_phrases)
+                barge_snap = self._barge_in_mode
                 threading.Thread(
                     target=self._run_phrase_check,
-                    args=(clip, phrases_snap),
+                    args=(clip, phrases_snap, barge_snap),
                     name="JarvisWakePhraseCheck",
                     daemon=True,
                 ).start()
 
-    def _run_phrase_check(self, clip: bytes, phrases: list[str]) -> None:
+    def _run_phrase_check(self, clip: bytes, phrases: list[str], allow_barge_in: bool = False) -> None:
         matched = ""
         trailing = ""
         try:
-            prompt = ", ".join(phrases[:6]) + ", सुनो जार्विस."
+            prompt = ", ".join(phrases[:6]) + ", सुनो जार्विस, ruko, stop."
             res = self._stt_engine.transcribe_pcm16(clip, sample_rate=16000, initial_prompt=prompt)  # type: ignore[union-attr]
-            hit, tail = match_wake_phrase(res.text, phrases)
+            hit, tail = match_wake_phrase(res.text, phrases, allow_barge_in_stops=allow_barge_in)
             if hit:
                 matched = hit
                 trailing = tail

@@ -51,6 +51,8 @@ class MainActivity : AppCompatActivity() {
 
     private var tts: TextToSpeech? = null
     private var uiRecognizer: SpeechRecognizer? = null
+    private var bargeInRecognizer: SpeechRecognizer? = null
+    private var isSpeakingTts: Boolean = false
     private var pageReady: Boolean = false
     private var pendingWakeCommand: String? = null
     private var pendingWakeOnly: Boolean = false
@@ -243,9 +245,81 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopBargeInListener()
         runCatching { uiRecognizer?.destroy() }
         runCatching { tts?.shutdown() }
         super.onDestroy()
+    }
+
+    private fun stopBargeInListener() {
+        runCatching {
+            bargeInRecognizer?.stopListening()
+            bargeInRecognizer?.cancel()
+            bargeInRecognizer?.destroy()
+        }
+        bargeInRecognizer = null
+    }
+
+    private fun startBargeInListener() {
+        if (!hasMicPermission() || !SpeechRecognizer.isRecognitionAvailable(this)) return
+        stopBargeInListener()
+        mainHandler.postDelayed({
+            if (!isSpeakingTts) return@postDelayed
+            runCatching {
+                val rec = SpeechRecognizer.createSpeechRecognizer(this)
+                bargeInRecognizer = rec
+                val bargeRegex = Regex(
+                    "(?:^|\\b)(suno\\s+jarvis|hey\\s+jarvis|ok\\s+jarvis|jarvis\\s+suno|ruko\\s+jarvis|stop\\s+jarvis|band\\s+karo|bas\\s+karo|ruko|jarvis|stop|chup)(?:\\b|$)(.*)",
+                    RegexOption.IGNORE_CASE,
+                )
+                rec.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+                    override fun onError(error: Int) {
+                        if (isSpeakingTts && bargeInRecognizer === rec) {
+                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInListener() }, 450L)
+                        }
+                    }
+
+                    private fun checkBargeInList(list: List<String>?): Boolean {
+                        if (!isSpeakingTts || list.isNullOrEmpty()) return false
+                        for (phrase in list) {
+                            val m = bargeRegex.find(phrase.trim()) ?: continue
+                            val trailing = m.groupValues.getOrNull(2)?.trim().orEmpty()
+                            isSpeakingTts = false
+                            runCatching { tts?.stop() }
+                            stopBargeInListener()
+                            webView.evaluateJavascript("window.__jarvisBargeIn(${JSONObject.quote(trailing)});", null)
+                            return true
+                        }
+                        return false
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        checkBargeInList(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        val hit = checkBargeInList(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+                        if (!hit && isSpeakingTts && bargeInRecognizer === rec) {
+                            mainHandler.postDelayed({ if (isSpeakingTts) startBargeInListener() }, 250L)
+                        }
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+                val ri = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 2)
+                }
+                rec.startListening(ri)
+            }
+        }, 180L)
     }
 
     private fun handleIncomingIntent(inIntent: Intent?) {
@@ -332,6 +406,8 @@ class MainActivity : AppCompatActivity() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
                         mainHandler.post {
+                            isSpeakingTts = false
+                            stopBargeInListener()
                             JarvisWakeService.setUiMicBusy(false)
                             webView.evaluateJavascript("window.__jarvisTtsDone();", null)
                         }
@@ -340,6 +416,8 @@ class MainActivity : AppCompatActivity() {
                     @Deprecated("Deprecated in API 21")
                     override fun onError(utteranceId: String?) {
                         mainHandler.post {
+                            isSpeakingTts = false
+                            stopBargeInListener()
                             JarvisWakeService.setUiMicBusy(false)
                             webView.evaluateJavascript("window.__jarvisTtsDone();", null)
                         }
@@ -633,8 +711,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun stopSpeaking() {
+            mainHandler.post {
+                isSpeakingTts = false
+                stopBargeInListener()
+                runCatching { tts?.stop() }
+                JarvisWakeService.setUiMicBusy(false)
+            }
+        }
+
+        @JavascriptInterface
         fun speak(text: String, lang: String) {
             mainHandler.post {
+                stopBargeInListener()
                 JarvisWakeService.setUiMicBusy(true)
                 tts?.let { engine ->
                     if (lang.startsWith("hi")) {
@@ -646,10 +735,14 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 val params = Bundle()
+                isSpeakingTts = true
                 val res = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, "jarvis_${System.currentTimeMillis()}")
                 if (res != TextToSpeech.SUCCESS) {
+                    isSpeakingTts = false
                     JarvisWakeService.setUiMicBusy(false)
                     webView.evaluateJavascript("window.__jarvisTtsDone();", null)
+                } else {
+                    startBargeInListener()
                 }
             }
         }

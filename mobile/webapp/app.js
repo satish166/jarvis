@@ -421,9 +421,97 @@
   qs('#cc-share-btn').addEventListener('click', () => triggerScreenShareAndSuggest());
   qs('#suggest-next-chip').addEventListener('click', () => triggerScreenShareAndSuggest('Analyze my current screen and tell me the best next step!'));
 
-  /* ---------------- 5. Voice Recognition & Neural Audio ---------------- */
+  /* ---------------- 5. Voice Recognition, Barge-In & Neural Audio ---------------- */
   let ttsDoneCallback = null;
   let activeAudioEl = null;
+  let bargeInRec = null;
+
+  const BARGE_IN_RE = /(?:^|\b)(suno\s+jarvis|hey\s+jarvis|ok\s+jarvis|jarvis\s+suno|ruko\s+jarvis|stop\s+jarvis|band\s+karo|ruk\s+jao|bas\s+karo|ruko|jarvis|stop|chup)(?:\b|$)(.*)$/i;
+
+  function stopBargeInMonitor() {
+    if (bargeInRec) {
+      try {
+        bargeInRec.onresult = null;
+        bargeInRec.onerror = null;
+        bargeInRec.onend = null;
+        bargeInRec.abort();
+      } catch (_) {}
+      bargeInRec = null;
+    }
+  }
+
+  function stopSpeaking() {
+    stopBargeInMonitor();
+    if (activeAudioEl) {
+      try {
+        activeAudioEl.onended = null;
+        activeAudioEl.onerror = null;
+        activeAudioEl.pause();
+        activeAudioEl.src = '';
+      } catch (_) {}
+      activeAudioEl = null;
+    }
+    try { window.speechSynthesis.cancel(); } catch (_) {}
+    if (isNativeApk() && typeof window.JarvisAndroid.stopSpeaking === 'function') {
+      try { window.JarvisAndroid.stopSpeaking(); } catch (_) {}
+    }
+    ttsDoneCallback = null;
+    if (state.coreState === 'SPEAKING') state.coreState = 'IDLE';
+  }
+
+  function handleBargeInInterrupt(trailingCmd = '') {
+    stopSpeaking();
+    const tail = (trailingCmd || '').replace(/^[\s,.:;-]+/, '').trim();
+    const pureStop = /^(?:ruko|ruk|stop|chup|band\s*karo|bas\s*karo)$/i.test(tail);
+    qs('#voice-status').textContent = 'Interrupted — Listening…';
+    if (tail && !pureStop) {
+      sendCommand(tail, true);
+    } else {
+      startListening({ autoFollowUp: true });
+    }
+  }
+
+  window.__jarvisBargeIn = (trailingCmd) => {
+    handleBargeInInterrupt(trailingCmd || '');
+  };
+
+  function startBargeInMonitor() {
+    stopBargeInMonitor();
+    if (isNativeApk()) return;
+    if (!(state.liveSession || state.handsFree)) return;
+    const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Rec) return;
+    try {
+      const rec = new Rec();
+      rec.lang = state.voiceLang;
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+      bargeInRec = rec;
+      rec.onresult = (ev) => {
+        if (state.coreState !== 'SPEAKING') return;
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const phrase = (ev.results[i][0]?.transcript || '').trim();
+          const m = phrase.match(BARGE_IN_RE);
+          if (m) {
+            handleBargeInInterrupt(m[2] || '');
+            return;
+          }
+        }
+      };
+      rec.onerror = () => {};
+      rec.onend = () => {
+        if (bargeInRec === rec && state.coreState === 'SPEAKING' && (state.liveSession || state.handsFree)) {
+          setTimeout(() => {
+            if (state.coreState === 'SPEAKING' && bargeInRec === rec) {
+              try { rec.start(); } catch (_) {}
+            }
+          }, 180);
+        }
+      };
+      rec.start();
+    } catch (_) {}
+  }
 
   function speakText(text, onDone = null) {
     const clean = (text || '').replace(/\([^)]*\)/g, '').trim();
@@ -432,21 +520,17 @@
       return;
     }
 
-    if (activeAudioEl) {
-      try {
-        activeAudioEl.pause();
-        activeAudioEl.src = '';
-      } catch (_) {}
-      activeAudioEl = null;
-    }
+    stopSpeaking();
 
     state.coreState = 'SPEAKING';
     const done = () => {
+      stopBargeInMonitor();
       if (state.coreState === 'SPEAKING') state.coreState = 'IDLE';
       ttsDoneCallback = null;
       if (typeof onDone === 'function') onDone();
     };
     ttsDoneCallback = done;
+    startBargeInMonitor();
 
     if (!isStandaloneApk() && state.token) {
       try {
@@ -530,16 +614,27 @@
     qs('#mic-btn').classList.remove('listening');
     if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
     updateVoiceHint();
-    const clean = (spokenText || '').trim();
+    let clean = (spokenText || '').trim();
     if (!clean) {
-      if (state.liveSession) setTimeout(() => startListening({ autoFollowUp: true }), 280);
+      if (state.liveSession || state.handsFree) setTimeout(() => startListening({ autoFollowUp: true }), 280);
       return;
     }
     if (['stop listening', 'band karo', 'bas karo', 'sleep jarvis', 'stop live'].includes(clean.toLowerCase())) {
       state.liveSession = false;
       syncLiveButtons();
-      speakText('Standing by, Sir.');
+      stopSpeaking();
+      qs('#voice-status').textContent = 'Voice paused — tap Mic or LIVE anytime';
       return;
+    }
+    const wakeOnlyMatch = clean.match(/^(?:hey|suno|ok|okay|hi)\s+jarvis\b[,\s.:;-]*(.*)$/i)
+      || clean.match(/^jarvis\s+suno\b[,\s.:;-]*(.*)$/i);
+    if (wakeOnlyMatch) {
+      const rest = (wakeOnlyMatch[1] || '').trim();
+      if (!rest) {
+        speakText('Haan bhai, bolo?', () => startListening({ autoFollowUp: true }));
+        return;
+      }
+      clean = rest;
     }
     sendCommand(clean, true);
   };
@@ -762,7 +857,7 @@
       const needsConfirmFollowUp = Boolean(
         res.await_voice_confirm || (res.pending_actions && res.pending_actions.length)
       );
-      const keepContinuous = state.liveSession || needsConfirmFollowUp;
+      const keepContinuous = state.liveSession || state.handsFree || needsConfirmFollowUp;
       if (res.reply) {
         addChatMessage('assistant', res.reply, res.provider ? `${res.provider.toUpperCase()}` : 'JARVIS', res.next_command || '');
         speakText(res.reply, () => {
@@ -1085,7 +1180,14 @@
     sendCommand(txt);
   });
 
-  qs('#mic-btn').addEventListener('click', () => startListening({ autoFollowUp: state.liveSession }));
+  qs('#mic-btn').addEventListener('click', () => {
+    if (state.coreState === 'SPEAKING' || state.coreState === 'THINKING') {
+      stopSpeaking();
+      startListening({ autoFollowUp: state.handsFree || state.liveSession });
+      return;
+    }
+    startListening({ autoFollowUp: state.handsFree || state.liveSession });
+  });
 
   qsa('.q-chip[data-cmd], [data-cmd]').forEach((btn) => {
     btn.addEventListener('click', () => sendCommand(btn.dataset.cmd || btn.textContent, true));
