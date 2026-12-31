@@ -29,6 +29,10 @@ object JarvisLocalEngine {
     private val recentMessages = mutableListOf<JSONObject>()
     private var latestNodes = JSONArray()
     private var combatCore: Boolean = false
+    @Volatile
+    var screenShareActive: Boolean = false
+    @Volatile
+    var lastSuggestedCommand: String = ""
 
     private val APP_ALIASES = mapOf(
         "whatsapp" to Pair("WhatsApp", "com.whatsapp"),
@@ -71,10 +75,17 @@ object JarvisLocalEngine {
         if (launchIntent == null) {
             val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val q = appLabel.ifBlank { pkg }.lowercase(Locale.ROOT)
+            val synonymPool = when {
+                q.contains("gallery") || q.contains("photo") -> listOf("gallery", "photos", "media", q)
+                q.contains("music") || q.contains("song") -> listOf("spotify", "music", "yt music", q)
+                q.contains("browser") -> listOf("chrome", "browser", "internet", q)
+                q.contains("video editor") || q.contains("edit") -> listOf("capcut", "vn", "inshot", q)
+                else -> listOf(q)
+            }
             val resolved = pm.queryIntentActivities(mainIntent, 0).firstOrNull { ri ->
                 val lbl = ri.loadLabel(pm)?.toString()?.lowercase(Locale.ROOT) ?: ""
                 val p = ri.activityInfo?.packageName?.lowercase(Locale.ROOT) ?: ""
-                lbl == q || lbl.contains(q) || p.contains(q)
+                synonymPool.any { s -> lbl == s || lbl.contains(s) || p.contains(s) }
             }
             val foundPkg = resolved?.activityInfo?.packageName
             if (!foundPkg.isNullOrBlank()) {
@@ -504,6 +515,214 @@ object JarvisLocalEngine {
         return res
     }
 
+    fun analyzeLiveScreen(context: Context, question: String, allowScreenshot: Boolean = true): JSONObject {
+        val acc = JarvisAccessibilityService.instance
+            ?: return JSONObject().apply {
+                put("ok", false)
+                put("suggestion", "Enable Accessibility UI Agent in SETTINGS so JARVIS can see your active screen and suggest next steps.")
+                put("next_command", "")
+            }
+
+        val activePkg = acc.getActivePackageName()
+        val nodes = acc.dumpInteractiveNodes()
+        latestNodes = nodes
+
+        var imgB64: String? = null
+        if (allowScreenshot) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            acc.captureScreenBase64 { b64 ->
+                imgB64 = b64
+                latch.countDown()
+            }
+            runCatching { latch.await(2600L, TimeUnit.MILLISECONDS) }
+        }
+
+        val q = question.ifBlank { "What is on my screen right now and what should I do next?" }
+        val prefs = context.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+        val host = prefs.getString("server_host", "")?.trim().orEmpty()
+        val port = prefs.getInt("http_port", 8765)
+        val token = prefs.getString("token", "")?.trim().orEmpty()
+
+        // Priority 1: Paired PC Server Multimodal Screen-Share Analyzer
+        if (host.isNotEmpty() && token.isNotEmpty()) {
+            val srvObj = runCatching {
+                val payload = JSONObject().apply {
+                    put("question", q)
+                    put("image_b64", imgB64 ?: "")
+                    put("active_app", activePkg)
+                    put("nodes", nodes)
+                }
+                val req = Request.Builder()
+                    .url("http://$host:$port/api/screen/analyze")
+                    .addHeader("Authorization", "Bearer $token")
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) JSONObject(resp.body?.string() ?: "{}") else null
+                }
+            }.getOrNull()
+            if (srvObj != null && srvObj.optBoolean("ok", false)) {
+                val nextCmd = srvObj.optString("next_command", "").trim()
+                if (nextCmd.isNotEmpty()) lastSuggestedCommand = nextCmd
+                return srvObj
+            }
+        }
+
+        val labels = mutableListOf<String>()
+        for (i in 0 until nodes.length()) {
+            val lbl = nodes.optJSONObject(i)?.optString("label", "")?.trim().orEmpty()
+            if (lbl.isNotEmpty() && lbl !in labels) labels.add(lbl)
+        }
+        val labelSummary = labels.take(28).joinToString(", ")
+
+        // Priority 2: On-Device Gemini Vision Multimodal REST API
+        val key = prefs.getString("device_gemini_key", "")?.trim().orEmpty()
+        if (key.isNotEmpty()) {
+            val parts = JSONArray().put(
+                JSONObject().put(
+                    "text",
+                    "You are JARVIS Live Screen Share Assistant. Look at the active Android screen and controls.\n" +
+                        "Reply ONLY in valid JSON with keys:\n" +
+                        "- \"suggestion\": 1-2 short natural sentences (English/Hinglish) describing what's visible & advising exact next step.\n" +
+                        "- \"next_command\": short actionable JARVIS command like \"tap Split\" or \"scroll down\" or \"\" if none.\n\n" +
+                        "Active package: $activePkg\nVisible controls: $labelSummary\nUser question: $q"
+                )
+            )
+            if (!imgB64.isNullOrBlank()) {
+                parts.put(
+                    JSONObject().put(
+                        "inline_data",
+                        JSONObject().put("mime_type", "image/jpeg").put("data", imgB64)
+                    )
+                )
+            }
+            val bodyJson = JSONObject().apply {
+                put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                put("generationConfig", JSONObject().apply {
+                    put("temperature", 0.3)
+                    put("maxOutputTokens", 240)
+                })
+            }
+            val req = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=$key")
+                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val gemParsed = runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null else {
+                        val txt = JSONObject(resp.body?.string() ?: "{}")
+                            .optJSONArray("candidates")?.optJSONObject(0)
+                            ?.optJSONObject("content")?.optJSONArray("parts")
+                            ?.optJSONObject(0)?.optString("text", "")?.trim().orEmpty()
+                        val cleanedJson = txt.trim('`').removePrefix("json").trim()
+                        if (cleanedJson.startsWith("{")) JSONObject(cleanedJson)
+                        else JSONObject().put("suggestion", txt).put("next_command", "")
+                    }
+                }
+            }.getOrNull()
+            if (gemParsed != null && gemParsed.optString("suggestion", "").isNotBlank()) {
+                val nextCmd = gemParsed.optString("next_command", "").trim()
+                if (nextCmd.isNotEmpty()) lastSuggestedCommand = nextCmd
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("provider", if (!imgB64.isNullOrBlank()) "gemini-vision" else "gemini")
+                    put("suggestion", gemParsed.optString("suggestion"))
+                    put("next_command", nextCmd)
+                }
+            }
+        }
+
+        // Priority 3: Local Interactive Nodes Advisor (works offline in ANY app!)
+        val suggestion = if (labels.isNotEmpty()) {
+            val cmd = "tap ${labels.first()}"
+            lastSuggestedCommand = cmd
+            "On ${activePkg.substringAfterLast('.').ifEmpty { "Screen" }}, I see: ${labels.take(6).joinToString(", ")}. Tell me which option to tap or ask me to apply '$cmd'."
+        } else {
+            "I am monitoring your screen ($activePkg). Ask me to scroll, swipe, type, or tap any visible option."
+        }
+        return JSONObject().apply {
+            put("ok", true)
+            put("provider", "screen-tree")
+            put("suggestion", suggestion)
+            put("next_command", lastSuggestedCommand)
+        }
+    }
+
+    private fun tryUniversalScreenAction(context: Context, rawText: String): JSONObject? {
+        val acc = JarvisAccessibilityService.instance ?: return null
+        val lower = rawText.lowercase(Locale.ROOT).trim()
+
+        // 1. User asking for screen-share analysis / next-step suggestions
+        val wantsSuggestion = listOf(
+            "what should i do", "kya karu", "kya kru", "aage kya", "age kya",
+            "suggest", "suggestion", "screen dekho", "dekho screen", "what's on screen",
+            "screen share", "screenshare", "help me", "guide me", "kahan dabau", "kha dabau",
+        ).any { lower.contains(it) }
+        if (wantsSuggestion) {
+            val res = analyzeLiveScreen(context, rawText, allowScreenshot = true)
+            return JSONObject().apply {
+                put("provider", res.optString("provider", "screen-tree"))
+                put("reply", res.optString("suggestion"))
+                put("next_command", res.optString("next_command", ""))
+                put("pending_actions", JSONArray())
+                put("await_voice_confirm", false)
+                put("executed", false)
+            }
+        }
+
+        // 2. Follow-up approval of JARVIS's suggested next step
+        if (lastSuggestedCommand.isNotEmpty() && lower in listOf("do it", "haan karo", "kar do", "krdo", "apply it", "yes do it", "yahi karo")) {
+            val cmd = lastSuggestedCommand
+            lastSuggestedCommand = ""
+            return JSONObject(handleLocalApi(context, "/api/chat", JSONObject().put("text", cmd).toString()))
+        }
+
+        // 3. Universal fuzzy match across LIVE visible UI elements inside ANY open app!
+        val stopWords = setOf(
+            "the", "a", "an", "to", "in", "on", "of", "for", "my", "this", "that", "button", "option", "icon",
+            "tap", "click", "press", "select", "open", "karo", "krdo", "kar", "do", "dabao", "par", "pe", "pr", "ko", "me", "mein", "please", "jarvis",
+        )
+        val tokens = lower.replace(Regex("[^\\w\\s]"), " ").split(Regex("\\s+")).filter { it.length >= 2 && it !in stopWords }
+        if (tokens.isEmpty()) return null
+
+        val nodes = acc.dumpInteractiveNodes()
+        var bestScore = 0
+        var bestNode: JSONObject? = null
+        for (i in 0 until nodes.length()) {
+            val n = nodes.optJSONObject(i) ?: continue
+            val lbl = n.optString("label", "").trim()
+            if (lbl.isEmpty()) continue
+            val lblLow = lbl.lowercase(Locale.ROOT)
+            var score = 0
+            for (tok in tokens) {
+                if (lblLow == tok) score += 4
+                else if (lblLow.contains(tok)) score += 2
+            }
+            if (score > 0 && n.optBoolean("clickable", false)) score += 1
+            if (score > bestScore) {
+                bestScore = score
+                bestNode = n
+            }
+        }
+        if (bestNode != null && bestScore >= 2) {
+            val label = bestNode.optString("label")
+            val p = makePlan(
+                "tap", "Active Screen", acc.getActivePackageName(),
+                "Tap $label", "Tap '$label'", label, "", false,
+                listOf(step("find_click", mapOf("queries" to listOf(label), "partial" to true))),
+            )
+            val exec = executeViaAccessibility(context, p)
+            return JSONObject().apply {
+                put("provider", "local-phone")
+                put("reply", if (exec.optBoolean("ok")) "Tapped '$label'." else exec.optString("message"))
+                put("pending_actions", JSONArray())
+                put("await_voice_confirm", false)
+                put("executed", exec.optBoolean("ok"))
+            }
+        }
+        return null
+    }
+
     private fun askDeviceGemini(context: Context, userText: String): String {
         val prefs = context.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
         val key = prefs.getString("device_gemini_key", "")?.trim() ?: ""
@@ -626,6 +845,14 @@ object JarvisLocalEngine {
                 JSONObject().put("ok", accOn).put("nodes", nodes).toString()
             }
 
+            "/api/screen/analyze" -> {
+                analyzeLiveScreen(
+                    context,
+                    body.optString("question", ""),
+                    allowScreenshot = body.optBoolean("capture", true),
+                ).toString()
+            }
+
             "/api/confirm" -> {
                 val aid = body.optString("action_id", "")
                 val edited = if (body.has("payload_text")) body.optString("payload_text", "") else null
@@ -719,6 +946,12 @@ object JarvisLocalEngine {
                         put("await_voice_confirm", false)
                         put("executed", ok)
                     }.toString()
+                }
+
+                // Universal screen-aware action or visual suggestion if user is operating inside ANY open app
+                val universalRes = tryUniversalScreenAction(context, text)
+                if (universalRes != null) {
+                    return universalRes.toString()
                 }
 
                 val aiReply = askDeviceGemini(context, text)

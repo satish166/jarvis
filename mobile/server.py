@@ -23,7 +23,7 @@ from typing import Any
 import websockets
 from websockets.asyncio.server import ServerConnection, serve as ws_serve
 
-from config.settings import DATA_DIR, JarvisSettings, has_gemini_api_key
+from config.settings import DATA_DIR, JarvisSettings, get_gemini_api_key, has_gemini_api_key
 from core.assistant import JarvisAssistant
 from mobile.adb_controller import AdbBridge
 from mobile.phone_actions import (
@@ -38,7 +38,8 @@ from mobile.phone_actions import (
 from mobile.video_studio import (
     MAX_UPLOAD_BYTES,
     analyze_reference_video,
-    render_matched_edit,
+    default_blueprint,
+    render_matched_edit_multi,
 )
 from voice.text_to_speech import TextToSpeechEngine
 
@@ -606,6 +607,8 @@ class JarvisMobileServer:
             "ref_path": "",
             "target_file": "",
             "target_path": "",
+            "target_files": [],
+            "target_paths": [],
             "blueprint": None,
             "last_render": None,
         }
@@ -619,12 +622,21 @@ class JarvisMobileServer:
             state = {
                 "ref_file": self._video_state.get("ref_file", ""),
                 "target_file": self._video_state.get("target_file", ""),
+                "target_files": list(self._video_state.get("target_files", [])),
                 "blueprint": self._video_state.get("blueprint"),
                 "last_render": self._video_state.get("last_render"),
             }
         return state
 
-    def register_video_upload(self, role: str, saved_path: Path) -> dict[str, Any]:
+    def clear_video_targets(self) -> dict[str, Any]:
+        with self._video_lock:
+            self._video_state["target_file"] = ""
+            self._video_state["target_path"] = ""
+            self._video_state["target_files"] = []
+            self._video_state["target_paths"] = []
+        return {"ok": True, "target_files": []}
+
+    def register_video_upload(self, role: str, saved_path: Path, reset_targets: bool = False) -> dict[str, Any]:
         if role == "ref":
             bp = analyze_reference_video(saved_path)
             bp_dict = bp.to_dict()
@@ -640,50 +652,151 @@ class JarvisMobileServer:
                 "blueprint": bp_dict,
             }
         with self._video_lock:
+            if reset_targets:
+                self._video_state["target_files"] = []
+                self._video_state["target_paths"] = []
+            files_list = list(self._video_state.get("target_files", []))
+            paths_list = list(self._video_state.get("target_paths", []))
+            files_list.append(saved_path.name)
+            paths_list.append(str(saved_path))
             self._video_state["target_file"] = saved_path.name
             self._video_state["target_path"] = str(saved_path)
+            self._video_state["target_files"] = files_list
+            self._video_state["target_paths"] = paths_list
         return {
             "ok": True,
             "role": "target",
             "file": saved_path.name,
             "size_bytes": saved_path.stat().st_size,
+            "target_count": len(files_list),
+            "target_files": files_list,
         }
 
     def run_video_match_edit(
         self,
         ref_file: str | None = None,
         target_file: str | None = None,
+        target_files: list[str] | None = None,
         use_reference_audio: bool = False,
     ) -> dict[str, Any]:
         with self._video_lock:
             state = dict(self._video_state)
         ref_path = VIDEO_STUDIO_DIR / Path(ref_file).name if ref_file else (Path(state["ref_path"]) if state.get("ref_path") else None)
-        tgt_path = VIDEO_STUDIO_DIR / Path(target_file).name if target_file else (Path(state["target_path"]) if state.get("target_path") else None)
-        if ref_path is None or not ref_path.is_file():
-            raise FileNotFoundError("Please upload a Reference Video first.")
-        if tgt_path is None or not tgt_path.is_file():
-            raise FileNotFoundError("Please upload your Target Video first.")
+        if target_files:
+            tgt_paths = [VIDEO_STUDIO_DIR / Path(f).name for f in target_files if f]
+        elif target_file:
+            tgt_paths = [VIDEO_STUDIO_DIR / Path(target_file).name]
+        else:
+            tgt_paths = [Path(p) for p in state.get("target_paths", []) if p and Path(p).is_file()]
+            if not tgt_paths and state.get("target_path"):
+                tgt_paths = [Path(state["target_path"])]
 
-        bp_dict = state.get("blueprint")
-        if not bp_dict or Path(state.get("ref_path", "")).name != ref_path.name:
-            bp = analyze_reference_video(ref_path)
-            bp_dict = bp.to_dict()
+        tgt_paths = [p for p in tgt_paths if p.is_file()]
+        if not tgt_paths:
+            raise FileNotFoundError("Please upload at least 1 raw target video first.")
+
+        if ref_path is not None and ref_path.is_file():
+            bp_dict = state.get("blueprint")
+            if not bp_dict or Path(state.get("ref_path", "")).name != ref_path.name:
+                bp_dict = analyze_reference_video(ref_path).to_dict()
+        else:
+            bp_dict = default_blueprint().to_dict()
 
         out_name = f"jarvis_edit_{int(time.time())}.mp4"
         out_path = VIDEO_STUDIO_DIR / out_name
-        render_res = render_matched_edit(
-            tgt_path,
+        render_res = render_matched_edit_multi(
+            tgt_paths,
             bp_dict,
             out_path,
             reference_audio_path=ref_path,
-            use_reference_audio=use_reference_audio,
+            use_reference_audio=bool(use_reference_audio and ref_path is not None and ref_path.is_file()),
+            export_best_clips=True,
         )
         download_url = f"/api/video/download?file={urllib.parse.quote(out_name)}"
         render_res["download_url"] = download_url
+        for r_item in render_res.get("rankings", []):
+            cf = r_item.get("cropped_file")
+            if cf:
+                r_item["download_url"] = f"/api/video/download?file={urllib.parse.quote(cf)}"
         with self._video_lock:
             self._video_state["blueprint"] = bp_dict
             self._video_state["last_render"] = render_res
-        return {"ok": True, "blueprint": bp_dict, "render": render_res, "download_url": download_url}
+        return {
+            "ok": True,
+            "blueprint": bp_dict,
+            "render": render_res,
+            "rankings": render_res.get("rankings", []),
+            "download_url": download_url,
+        }
+
+    def analyze_screen_share(
+        self,
+        question: str = "",
+        image_b64: str = "",
+        active_app: str = "",
+        nodes: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Analyze live shared screen screenshot + UI nodes and return actionable next-step suggestions."""
+        q = question.strip() or "Look at my current screen and tell me concisely what I should do next."
+        node_list = nodes if nodes is not None else self.coordinator.bridge_status().get("latest_screen_nodes", [])
+        labels = [str(n.get("label") or n.get("text") or n.get("content_desc") or "").strip() for n in (node_list or [])]
+        labels = [x for x in labels if x][:35]
+        ctx_text = f"Active app: {active_app or 'Unknown'}\nVisible elements: {', '.join(labels) if labels else 'None reported'}\nUser question: {q}"
+
+        if has_gemini_api_key():
+            api_key = get_gemini_api_key()
+            parts: list[dict[str, Any]] = [
+                {
+                    "text": (
+                        "You are JARVIS Live Screen Co-Pilot. Inspect this phone/desktop screen and visible UI controls. "
+                        "Reply ONLY in valid JSON with keys:\n"
+                        "- \"suggestion\": 1-2 short conversational sentences (English/Hinglish matching user) telling user what is visible and exact best next step.\n"
+                        "- \"next_command\": short executable JARVIS command e.g. \"tap Split\" or \"scroll down\" or \"\" if no click needed.\n\n"
+                        f"{ctx_text}"
+                    )
+                }
+            ]
+            if image_b64 and len(image_b64) > 64:
+                clean_b64 = image_b64.split(",", 1)[-1].strip()
+                parts.append({"inline_data": {"mime_type": "image/jpeg", "data": clean_b64}})
+            payload = json.dumps({"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.3, "maxOutputTokens": 260}}).encode("utf-8")
+            try:
+                req = urllib.request.Request(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key={urllib.parse.quote(api_key)}",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=14.0) as resp:
+                    raw_obj = json.loads(resp.read().decode("utf-8"))
+                txt = raw_obj["candidates"][0]["content"]["parts"][0]["text"].strip()
+                txt = txt.strip("`").replace("json\n", "", 1).strip()
+                parsed = json.loads(txt) if txt.startswith("{") else {"suggestion": txt, "next_command": ""}
+                return {
+                    "ok": True,
+                    "provider": "gemini-vision" if image_b64 else "gemini",
+                    "suggestion": str(parsed.get("suggestion", txt)).strip(),
+                    "next_command": str(parsed.get("next_command", "")).strip(),
+                }
+            except Exception as exc:
+                logger.warning("Gemini screen-share analysis fallback (%s)", exc)
+
+        # Fallback: local AI / Accessibility interactive options summary
+        if labels:
+            top = ", ".join(labels[:6])
+            cmd = f"tap {labels[0]}"
+            return {
+                "ok": True,
+                "provider": "screen-tree",
+                "suggestion": f"On screen ({active_app or 'Active App'}), I see: {top}. Tell me which option to tap, or say '{cmd}'.",
+                "next_command": cmd,
+            }
+        return {
+            "ok": True,
+            "provider": "local",
+            "suggestion": "Screen Share ready. Open any app on your phone (or grant Display/Accessibility) and ask me 'Aage kya karu?'.",
+            "next_command": "Read screen",
+        }
 
     def lan_url(self) -> str:
         ip = detect_lan_ip()
@@ -919,7 +1032,11 @@ class JarvisMobileServer:
                             dest.unlink(missing_ok=True)
                             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Empty upload body"})
                             return
-                        res = server_ref.register_video_upload(role, dest)
+                        res = server_ref.register_video_upload(
+                            role,
+                            dest,
+                            reset_targets=((query.get("reset") or ["0"])[0].strip() == "1"),
+                        )
                         self._send_json(HTTPStatus.OK, res)
                     except Exception as exc:
                         self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
@@ -1005,19 +1122,38 @@ class JarvisMobileServer:
                     self._send_json(HTTPStatus.OK, {"ok": True, "combat_core": state})
                     return
 
+                if path == "/api/video/clear":
+                    self._send_json(HTTPStatus.OK, server_ref.clear_video_targets())
+                    return
+
                 if path == "/api/video/match_edit":
                     ref_name = str(body.get("ref_file", "")).strip()
                     tgt_name = str(body.get("target_file", "")).strip()
+                    tgt_list = body.get("target_files") if isinstance(body.get("target_files"), list) else None
                     use_ref_audio = bool(body.get("use_reference_audio", False))
                     try:
                         res = server_ref.run_video_match_edit(
                             ref_file=ref_name or None,
                             target_file=tgt_name or None,
+                            target_files=[str(x) for x in tgt_list] if tgt_list else None,
                             use_reference_audio=use_ref_audio,
                         )
                         self._send_json(HTTPStatus.OK, res)
                     except Exception as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/screen/analyze":
+                    try:
+                        res = server_ref.analyze_screen_share(
+                            question=str(body.get("question", "")),
+                            image_b64=str(body.get("image_b64", "")),
+                            active_app=str(body.get("active_app", "")),
+                            nodes=body.get("nodes") if isinstance(body.get("nodes"), list) else None,
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint"})

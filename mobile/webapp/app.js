@@ -20,6 +20,8 @@
     voiceLang: localStorage.getItem('jarvis_voice_lang') || 'en-IN',
     handsFree: localStorage.getItem('jarvis_hands_free') !== '0',
     liveSession: false,
+    screenShareOn: false,
+    displayStream: null,
     pendingActions: [],
     recognizing: false,
     autoFollowUpArmed: false,
@@ -30,6 +32,7 @@
       wake_enabled: false,
       wake_running: false,
       bubble_running: false,
+      screen_share: false,
       standalone: false,
       server_host: '',
       http_port: 8765,
@@ -37,9 +40,9 @@
     },
     studio: {
       refFileObj: null,
-      targetFileObj: null,
+      targetFileObjs: [],
       refUploadedName: '',
-      targetUploadedName: '',
+      targetUploadedNames: [],
       blueprint: null,
     },
   };
@@ -63,7 +66,7 @@
 
     coreCtx.clearRect(0, 0, w, h);
 
-    const isBusy = state.coreState === 'LISTENING' || state.coreState === 'THINKING' || state.coreState === 'SPEAKING' || state.liveSession;
+    const isBusy = state.coreState === 'LISTENING' || state.coreState === 'THINKING' || state.coreState === 'SPEAKING' || state.liveSession || state.screenShareOn;
     const speedMult = state.coreState === 'THINKING' ? 2.4 : isBusy ? 1.55 : 0.75;
     const pulse = Math.sin(t * 2.2) * (isBusy ? 5.5 : 2.5);
 
@@ -88,7 +91,7 @@
     coreCtx.arc(cx, cy, 62 - pulse * 0.6, -t * 1.2 * speedMult, -t * 1.2 * speedMult + Math.PI * 1.55);
     coreCtx.stroke();
 
-    coreCtx.strokeStyle = 'rgba(226, 242, 255, 0.36)';
+    coreCtx.strokeStyle = state.screenShareOn ? 'rgba(52, 211, 153, 0.55)' : 'rgba(226, 242, 255, 0.36)';
     coreCtx.lineWidth = 1.4;
     coreCtx.setLineDash([4, 6]);
     coreCtx.beginPath();
@@ -101,9 +104,10 @@
     coreCtx.arc(cx, cy, 31 + pulse * 0.4, 0, Math.PI * 2);
     coreCtx.fill();
 
-    qs('#core-state-lbl').textContent = state.liveSession && state.coreState === 'IDLE' ? 'LIVE' : state.coreState;
+    qs('#core-state-lbl').textContent = state.screenShareOn && state.coreState === 'IDLE'
+      ? 'SHARE'
+      : (state.liveSession && state.coreState === 'IDLE' ? 'LIVE' : state.coreState);
 
-    // Waveform
     const ww = waveCanvas.width;
     const wh = waveCanvas.height;
     waveCtx.clearRect(0, 0, ww, wh);
@@ -115,7 +119,7 @@
       const barH = Math.max(3, (n * wh * 0.78) * amp + 3);
       const x = i * barW + barW * 0.25;
       const y = (wh - barH) / 2;
-      waveCtx.fillStyle = primary;
+      waveCtx.fillStyle = state.screenShareOn ? '#34d399' : primary;
       waveCtx.fillRect(x, y, Math.max(2.5, barW * 0.45), barH);
     }
 
@@ -173,7 +177,7 @@
     return res.json();
   }
 
-  function addChatMessage(role, text, meta = '') {
+  function addChatMessage(role, text, meta = '', actionCmd = '') {
     const feed = qs('#chat-feed');
     const div = document.createElement('div');
     div.className = `msg ${role}`;
@@ -186,6 +190,15 @@
     const txt = document.createElement('div');
     txt.textContent = text;
     div.appendChild(txt);
+    if (actionCmd) {
+      const actBtn = document.createElement('button');
+      actBtn.type = 'button';
+      actBtn.className = 'node-chip';
+      actBtn.style.marginTop = '6px';
+      actBtn.textContent = `▶ Run: ${actionCmd}`;
+      actBtn.addEventListener('click', () => sendCommand(actionCmd, true));
+      div.appendChild(actBtn);
+    }
     feed.appendChild(div);
     feed.scrollTop = feed.scrollHeight;
   }
@@ -203,23 +216,31 @@
 
   qs('#hdr-settings-btn').addEventListener('click', () => switchTab('settings'));
 
-  /* ---------------- 4. Native Android Status & Gemini-Style Live Orb ---------------- */
+  /* ---------------- 4. Native Android Status, Live Orb & Screen Share ---------------- */
   function syncLiveButtons() {
-    const active = state.liveSession || Boolean(state.nativeStatus.bubble_running);
+    const liveOn = state.liveSession || Boolean(state.nativeStatus.bubble_running);
+    const shareOn = state.screenShareOn || Boolean(state.nativeStatus.screen_share);
+
     const bubbleBtn = qs('#bubble-btn');
-    bubbleBtn.classList.toggle('active', active);
-    qs('.chip-lbl', bubbleBtn).textContent = active ? 'LIVE ON' : 'LIVE';
+    bubbleBtn.classList.toggle('active', liveOn);
+    qs('.chip-lbl', bubbleBtn).textContent = liveOn ? 'LIVE ON' : 'LIVE';
 
     const dockBtn = qs('#live-dock-btn');
     if (dockBtn) {
-      dockBtn.classList.toggle('active', active);
-      qs('.live-txt', dockBtn).textContent = active ? 'ON' : 'LIVE';
+      dockBtn.classList.toggle('active', liveOn);
+      qs('.live-txt', dockBtn).textContent = liveOn ? 'ON' : 'LIVE';
+    }
+
+    const shareBtn = qs('#screen-share-btn');
+    if (shareBtn) {
+      shareBtn.classList.toggle('active', shareOn);
     }
   }
 
   function applyNativeStatus(rawObj) {
     state.nativeStatus = { ...state.nativeStatus, ...rawObj };
     const ns = state.nativeStatus;
+    if (typeof ns.screen_share === 'boolean') state.screenShareOn = ns.screen_share;
     syncLiveButtons();
 
     const nativeCard = qs('#android-native-card');
@@ -238,13 +259,13 @@
 
       const accLbl = qs('#set-acc-status');
       accLbl.textContent = ns.accessibility
-        ? 'ACTIVE — taps, scroll, typing & CapCut automation enabled'
+        ? 'ACTIVE — can view screen, tap, scroll & type inside any app'
         : 'OFF — tap Open to enable JARVIS Accessibility';
 
       const ovlLbl = qs('#set-ovl-status');
       ovlLbl.textContent = ns.overlay
         ? 'GRANTED — Live Orb stays active over any app'
-        : 'OFF — tap Grant so Live Orb stays open over WhatsApp/CapCut';
+        : 'OFF — tap Grant so Live Orb stays open over WhatsApp, CapCut & any app';
 
       const badge = qs('#native-mode-badge');
       badge.textContent = ns.standalone ? 'STANDALONE' : 'PC LINKED';
@@ -278,7 +299,6 @@
 
   function toggleLiveExperience() {
     if (!isNativeApk() || typeof window.JarvisAndroid.setFloatingBubbleEnabled !== 'function') {
-      // Browser fallback: toggle continuous in-page Live session
       state.liveSession = !state.liveSession;
       syncLiveButtons();
       if (state.liveSession) {
@@ -294,36 +314,112 @@
     if (state.nativeStatus.bubble_running || state.liveSession) {
       state.liveSession = false;
       window.JarvisAndroid.setFloatingBubbleEnabled(false);
-      applyNativeStatus({ bubble_running: false });
+      applyNativeStatus({ bubble_running: false, screen_share: false });
       updateVoiceHint();
       return;
     }
 
-    // Request / launch Floating Live Orb with continuous listening ON!
     const launched = window.JarvisAndroid.setFloatingBubbleEnabled(true);
     if (launched) {
       state.liveSession = true;
       applyNativeStatus({ bubble_running: true });
       addChatMessage(
         'assistant',
-        'JARVIS Live Orb launched! Now open WhatsApp, CapCut, or Instagram — JARVIS stays floating & listening continuously step-by-step.',
+        'JARVIS Live Orb launched! Now open WhatsApp, CapCut, YouTube, or any app — JARVIS stays floating & listening step-by-step.',
         'LIVE ORB'
       );
     } else {
-      // Overlay screen opened; also keep in-app continuous Live ready immediately!
       state.liveSession = true;
       syncLiveButtons();
       addChatMessage(
         'assistant',
-        'Allow "Display over other apps" on the screen that just opened — then JARVIS Live Orb will automatically start floating over WhatsApp, CapCut & every app!',
+        'Allow "Display over other apps" on the screen that just opened — then JARVIS Live Orb will automatically start floating over any app!',
         'PERMISSION'
       );
+    }
+  }
+
+  async function captureBrowserFrameB64() {
+    if (!state.displayStream) return '';
+    try {
+      const track = state.displayStream.getVideoTracks()[0];
+      if (!track || track.readyState !== 'live') return '';
+      const vid = document.createElement('video');
+      vid.srcObject = state.displayStream;
+      vid.muted = true;
+      await vid.play();
+      const scale = Math.min(1, 720 / Math.max(vid.videoWidth || 720, vid.videoHeight || 720));
+      const cw = Math.max(160, Math.round((vid.videoWidth || 640) * scale));
+      const ch = Math.max(160, Math.round((vid.videoHeight || 360) * scale));
+      const c = document.createElement('canvas');
+      c.width = cw;
+      c.height = ch;
+      c.getContext('2d').drawImage(vid, 0, 0, cw, ch);
+      vid.pause();
+      vid.srcObject = null;
+      return c.toDataURL('image/jpeg', 0.68);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  async function triggerScreenShareAndSuggest(question = 'What is on screen and what should I do next?') {
+    // 1. Inside Android APK -> launch Floating Live Orb WITH Screen Share enabled over ANY phone app!
+    if (isNativeApk() && typeof window.JarvisAndroid.startScreenShareLive === 'function') {
+      const ok = window.JarvisAndroid.startScreenShareLive();
+      if (ok) {
+        state.liveSession = true;
+        state.screenShareOn = !state.screenShareOn;
+        syncLiveButtons();
+        addChatMessage(
+          'assistant',
+          state.screenShareOn
+            ? 'Screen Share + Live Orb ON! Switch to any app and ask "Aage kya karu?" or tap Screen:ON on the orb for instant suggestions.'
+            : 'Screen Share toggled.',
+          'SCREEN SHARE'
+        );
+      }
+      return;
+    }
+
+    // 2. Inside Web Browser -> use real getDisplayMedia Screen Capture if available + analyze!
+    if (!state.displayStream && navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
+      try {
+        state.displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        state.screenShareOn = true;
+        state.displayStream.getVideoTracks()[0].addEventListener('ended', () => {
+          state.displayStream = null;
+          state.screenShareOn = false;
+          syncLiveButtons();
+        });
+        syncLiveButtons();
+      } catch (_) {}
+    }
+
+    state.coreState = 'THINKING';
+    try {
+      const b64 = await captureBrowserFrameB64();
+      const res = await api('/api/screen/analyze', 'POST', {
+        question,
+        image_b64: b64,
+        active_app: b64 ? 'Shared Display' : 'Paired Android Screen',
+      });
+      const reply = res.suggestion || res.reply || 'Screen checked.';
+      addChatMessage('assistant', reply, (res.provider || 'SCREEN').toUpperCase(), res.next_command || '');
+      speakText(reply);
+    } catch (_) {
+      addChatMessage('assistant', 'Screen Share ready once linked or permission granted.', 'SCREEN');
+    } finally {
+      if (state.coreState === 'THINKING') state.coreState = 'IDLE';
     }
   }
 
   qs('#bubble-btn').addEventListener('click', toggleLiveExperience);
   qs('#live-dock-btn').addEventListener('click', toggleLiveExperience);
   qs('#cc-bubble-btn').addEventListener('click', toggleLiveExperience);
+  qs('#screen-share-btn').addEventListener('click', () => triggerScreenShareAndSuggest());
+  qs('#cc-share-btn').addEventListener('click', () => triggerScreenShareAndSuggest());
+  qs('#suggest-next-chip').addEventListener('click', () => triggerScreenShareAndSuggest('Analyze my current screen and tell me the best next step!'));
 
   /* ---------------- 5. Voice Recognition & Neural Audio ---------------- */
   let ttsDoneCallback = null;
@@ -352,7 +448,6 @@
     };
     ttsDoneCallback = done;
 
-    // 1. Prefer real JARVIS neural British voice from PC server when paired
     if (!isStandaloneApk() && state.token) {
       try {
         const ttsUrl = `/api/tts?text=${encodeURIComponent(clean.slice(0, 420))}&token=${encodeURIComponent(state.token)}&_ts=${Date.now()}`;
@@ -502,25 +597,21 @@
         else interim += ev.results[i][0].transcript;
       }
       if (interim) window.__jarvisVoicePartial(interim);
-      if (finalStr) {
-        window.__jarvisVoiceResult(finalStr);
-      }
+      if (finalStr) window.__jarvisVoiceResult(finalStr);
     };
     rec.onerror = (ev) => window.__jarvisVoiceError(ev?.error === 'no-speech' ? 6 : 7);
     rec.onend = () => {
-      if (state.recognizing && !finalStr) {
-        window.__jarvisVoiceError(7);
-      }
+      if (state.recognizing && !finalStr) window.__jarvisVoiceError(7);
     };
     rec.start();
   }
 
   function updateVoiceHint() {
-    qs('#voice-status').textContent = state.liveSession
-      ? 'LIVE ON • Speak continuously across WhatsApp, CapCut & apps'
-      : (state.handsFree
-        ? 'Tap LIVE for continuous voice over WhatsApp, CapCut & all apps'
-        : 'Tap mic & speak English / Hinglish / Hindi');
+    qs('#voice-status').textContent = state.screenShareOn
+      ? 'SCREEN SHARE LIVE • Ask "Aage kya karu?" for visual next steps'
+      : (state.liveSession
+        ? 'LIVE ON • Continuously listening across WhatsApp, CapCut & all apps'
+        : 'Tap LIVE to talk & control any app • Tap 🖥 for Screen Share suggestions');
   }
 
   /* ---------------- 6. Theme & Confirm Actions ---------------- */
@@ -643,8 +734,7 @@
     addChatMessage('user', text);
     state.coreState = 'THINKING';
 
-    // If launching an app during Live / Voice mode, arm the Floating Live Bubble BEFORE leaving the Activity!
-    const mightSwitchApp = /\b(?:open|launch|start|kholo|khol|chalao|chalu|whatsapp|instagram|insta|capcut|youtube|linkedin|chrome|spotify|gmail|snapchat|telegram)\b/i.test(text);
+    const mightSwitchApp = /\b(?:open|launch|start|kholo|khol|chalao|chalu|whatsapp|instagram|insta|capcut|youtube|linkedin|chrome|spotify|gmail|snapchat|telegram|gallery|photos)\b/i.test(text);
     if ((fromVoice || state.liveSession) && mightSwitchApp && isNativeApk() && typeof window.JarvisAndroid.ensureLiveOverlayHandoff === 'function') {
       const handedOff = window.JarvisAndroid.ensureLiveOverlayHandoff();
       if (handedOff) applyNativeStatus({ bubble_running: true });
@@ -662,7 +752,7 @@
       );
       const keepContinuous = state.liveSession || needsConfirmFollowUp;
       if (res.reply) {
-        addChatMessage('assistant', res.reply, res.provider ? `${res.provider.toUpperCase()}` : 'JARVIS');
+        addChatMessage('assistant', res.reply, res.provider ? `${res.provider.toUpperCase()}` : 'JARVIS', res.next_command || '');
         speakText(res.reply, () => {
           if (keepContinuous && (fromVoice || state.handsFree || state.liveSession)) {
             startListening({ autoFollowUp: true });
@@ -678,7 +768,7 @@
     }
   }
 
-  /* ---------------- 7. Video Studio (Reference Analyze + Auto-Render) ---------------- */
+  /* ---------------- 7. Multi-Clip Video Studio (4-5+ Raw Videos, Auto-Crop & Scorecard) ---------------- */
   function renderBlueprint(bp) {
     if (!bp) return;
     state.studio.blueprint = bp;
@@ -708,21 +798,45 @@
     }
   }
 
-  async function uploadVideoFile(role, file) {
-    if (!file) return;
-    const labelEl = role === 'ref' ? qs('#ref-file-label') : qs('#target-file-label');
-    const tileEl = labelEl.closest('.drop-tile');
-    labelEl.textContent = `${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB)`;
-    tileEl.classList.add('ready');
-
-    if (isStandaloneApk()) {
-      qs('#studio-status').textContent = 'Standalone mode: link PC Server in SETTINGS to auto-render matched MP4s, or tap Start Live Orb below to edit live inside CapCut!';
+  function renderClipRankings(rankings) {
+    const box = qs('#clip-rankings-box');
+    const list = qs('#clip-rankings-list');
+    list.innerHTML = '';
+    if (!rankings || !rankings.length) {
+      box.classList.add('hidden');
       return;
     }
+    box.classList.remove('hidden');
+    for (const item of rankings) {
+      const row = document.createElement('div');
+      row.className = `rank-item ${item.rank === 1 ? 'top' : ''}`;
+      const info = document.createElement('div');
+      info.className = 'rank-info';
+      const title = document.createElement('div');
+      title.className = 'rank-title';
+      title.textContent = `#${item.rank} ${item.file} — ${item.score}/100`;
+      const sub = document.createElement('div');
+      sub.className = 'rank-sub';
+      const winStr = Array.isArray(item.best_window_s) ? `${item.best_window_s[0]}s–${item.best_window_s[1]}s` : '';
+      sub.textContent = `${item.verdict} • Best ${winStr}`;
+      info.appendChild(title);
+      info.appendChild(sub);
+      row.appendChild(info);
 
-    qs('#studio-engine-pill').textContent = 'UPLOADING…';
-    qs('#studio-status').textContent = `Uploading ${role === 'ref' ? 'reference' : 'target'} video (${file.name})…`;
-    const url = `/api/video/upload?role=${encodeURIComponent(role)}&filename=${encodeURIComponent(file.name)}`;
+      if (item.download_url) {
+        const dl = document.createElement('a');
+        dl.className = 'rank-dl';
+        dl.href = `${item.download_url}&token=${encodeURIComponent(state.token)}`;
+        dl.download = item.cropped_file || `cropped_clip_${item.rank}.mp4`;
+        dl.textContent = '⬇ Crop';
+        row.appendChild(dl);
+      }
+      list.appendChild(row);
+    }
+  }
+
+  async function uploadSingleVideo(role, file, resetTargets = false) {
+    const url = `/api/video/upload?role=${encodeURIComponent(role)}&reset=${resetTargets ? '1' : '0'}&filename=${encodeURIComponent(file.name)}`;
     const res = await fetch(url, {
       method: 'POST',
       headers: {
@@ -735,64 +849,104 @@
     if (!res.ok || !data.ok) {
       throw new Error(data.error || `Upload failed (${res.status})`);
     }
-    if (role === 'ref') {
-      state.studio.refUploadedName = data.file;
-      if (data.blueprint) renderBlueprint(data.blueprint);
-      qs('#studio-status').textContent = `Reference analyzed (${data.blueprint?.pacing_style || 'Ready'}). Now tap Auto-Edit!`;
-    } else {
-      state.studio.targetUploadedName = data.file;
-      qs('#studio-status').textContent = `Target video uploaded (${data.file}). Ready to edit!`;
-    }
-    qs('#studio-engine-pill').textContent = 'READY';
+    return data;
   }
 
   qs('#ref-video-input').addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     state.studio.refFileObj = file || null;
-    if (file) {
-      try {
-        await uploadVideoFile('ref', file);
-      } catch (err) {
-        qs('#studio-engine-pill').textContent = 'ERROR';
-        qs('#studio-status').textContent = err.message || 'Reference upload failed';
-      }
+    if (!file) return;
+    const labelEl = qs('#ref-file-label');
+    labelEl.textContent = `${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB)`;
+    labelEl.closest('.drop-tile').classList.add('ready');
+
+    if (isStandaloneApk()) {
+      qs('#studio-status').textContent = 'Standalone mode: link PC Server in SETTINGS to auto-render & score clips, or use Live Orb + Screen Share below!';
+      return;
+    }
+
+    qs('#studio-engine-pill').textContent = 'ANALYZING…';
+    qs('#studio-status').textContent = `Uploading & analyzing reference ${file.name}…`;
+    try {
+      const data = await uploadSingleVideo('ref', file);
+      state.studio.refUploadedName = data.file;
+      if (data.blueprint) renderBlueprint(data.blueprint);
+      qs('#studio-engine-pill').textContent = 'READY';
+      qs('#studio-status').textContent = `Reference analyzed (${data.blueprint?.pacing_style || 'Ready'}). Now pick 4–5+ raw videos!`;
+    } catch (err) {
+      qs('#studio-engine-pill').textContent = 'ERROR';
+      qs('#studio-status').textContent = err.message || 'Reference upload failed';
     }
   });
 
   qs('#target-video-input').addEventListener('change', async (e) => {
-    const file = e.target.files?.[0];
-    state.studio.targetFileObj = file || null;
-    if (file) {
-      try {
-        await uploadVideoFile('target', file);
-      } catch (err) {
-        qs('#studio-engine-pill').textContent = 'ERROR';
-        qs('#studio-status').textContent = err.message || 'Target upload failed';
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    state.studio.targetFileObjs = files;
+
+    const labelEl = qs('#target-file-label');
+    labelEl.textContent = files.length === 1 ? files[0].name : `${files.length} videos selected`;
+    labelEl.closest('.drop-tile').classList.add('ready');
+    qs('#target-batch-count').textContent = `${files.length} raw clip${files.length > 1 ? 's' : ''} queued`;
+    qs('#clear-batch-btn').classList.remove('hidden');
+
+    if (isStandaloneApk()) {
+      qs('#studio-status').textContent = 'Link PC Server in SETTINGS for multi-clip AI cropping & scorecard.';
+      return;
+    }
+
+    qs('#studio-engine-pill').textContent = 'UPLOADING…';
+    state.studio.targetUploadedNames = [];
+    try {
+      for (let i = 0; i < files.length; i++) {
+        qs('#studio-status').textContent = `Uploading clip ${i + 1}/${files.length}: ${files[i].name}…`;
+        const data = await uploadSingleVideo('target', files[i], i === 0);
+        state.studio.targetUploadedNames = data.target_files || [...state.studio.targetUploadedNames, data.file];
       }
+      qs('#studio-engine-pill').textContent = 'READY';
+      qs('#target-batch-count').textContent = `${state.studio.targetUploadedNames.length} raw clips uploaded & ready`;
+      qs('#studio-status').textContent = `${files.length} clips ready! Tap button below to auto-crop, rank best shots & render.`;
+    } catch (err) {
+      qs('#studio-engine-pill').textContent = 'ERROR';
+      qs('#studio-status').textContent = err.message || 'Multi-video upload failed';
+    }
+  });
+
+  qs('#clear-batch-btn').addEventListener('click', async () => {
+    state.studio.targetFileObjs = [];
+    state.studio.targetUploadedNames = [];
+    qs('#target-file-label').textContent = 'Pick Multiple Videos…';
+    qs('#target-file-label').closest('.drop-tile').classList.remove('ready');
+    qs('#target-batch-count').textContent = '0 raw clips queued';
+    qs('#clear-batch-btn').classList.add('hidden');
+    qs('#clip-rankings-box').classList.add('hidden');
+    if (!isStandaloneApk()) {
+      try { await api('/api/video/clear', 'POST', {}); } catch (_) {}
     }
   });
 
   qs('#render-match-btn').addEventListener('click', async () => {
     if (isStandaloneApk()) {
-      qs('#studio-status').textContent = 'Link PC Server in SETTINGS for server-side auto-edit, or tap Start Live Orb + Open CapCut below!';
+      qs('#studio-status').textContent = 'Link PC Server in SETTINGS for server-side auto-crop & scoring, or use Live Orb + Screen Share below!';
       return;
     }
     const statusEl = qs('#studio-status');
     const pill = qs('#studio-engine-pill');
     const useRefAudio = Boolean(qs('#use-ref-audio-chk').checked);
-    pill.textContent = 'RENDERING…';
-    statusEl.textContent = 'Matching cut rhythm, crop ratio & color grade…';
+    pill.textContent = 'SCORING…';
+    statusEl.textContent = 'Evaluating sharpness, motion & lighting across clips, cropping best parts & matching style…';
     try {
       const res = await api('/api/video/match_edit', 'POST', {
         ref_file: state.studio.refUploadedName,
-        target_file: state.studio.targetUploadedName,
+        target_files: state.studio.targetUploadedNames,
         use_reference_audio: useRefAudio,
       });
       if (!res.ok) throw new Error(res.error || 'Render failed');
       if (res.blueprint) renderBlueprint(res.blueprint);
+      renderClipRankings(res.rankings || res.render?.rankings || []);
       const r = res.render;
       pill.textContent = 'DONE';
-      statusEl.textContent = `Rendered ${r.output_file} (${r.duration_s}s, ${r.segments_matched} matched cuts in ${r.render_ms}ms).`;
+      statusEl.textContent = `Evaluated ${r.clips_evaluated || 1} clip(s), picked top moments into ${r.duration_s}s edit (${r.width}x${r.height}). Download final edit or any individual cropped clip below!`;
 
       const fullUrl = `${res.download_url}&token=${encodeURIComponent(state.token)}`;
       const previewBox = qs('#render-preview-box');
@@ -802,10 +956,13 @@
       dlEl.href = fullUrl;
       dlEl.download = r.output_file;
       previewBox.classList.remove('hidden');
-      speakText(`Your style-matched edit is ready, Sir. ${r.segments_matched} rhythmic cuts matched in ${r.width} by ${r.height}.`);
+      const topPick = (res.rankings || [])[0];
+      speakText(topPick
+        ? `Scored ${r.clips_evaluated} clips, Sir. ${topPick.file} ranked best at ${Math.round(topPick.score)} percent. Final edit and individual cropped clips are ready.`
+        : `Your style-matched edit is ready, Sir.`);
     } catch (err) {
       pill.textContent = 'READY';
-      statusEl.textContent = err.message || 'Upload both Reference and Target videos first.';
+      statusEl.textContent = err.message || 'Upload at least 1 raw video first.';
     }
   });
 
@@ -878,8 +1035,8 @@
         addChatMessage(
           'assistant',
           standalone
-            ? 'JARVIS Phone Agent ready. Tap the glowing LIVE button below to float JARVIS over WhatsApp, CapCut & every app — it stays listening step-by-step!'
-            : 'JARVIS Mobile Agent online, Sir. Tap LIVE for continuous voice over apps, or use STUDIO to auto-edit videos.',
+            ? 'JARVIS Phone Agent ready. Tap LIVE to stay active over WhatsApp, CapCut & any app, or 🖥 for Screen Share suggestions!'
+            : 'JARVIS Mobile Agent online, Sir. Use LIVE + Screen Share for live app control, or drop 4–5+ raw clips in STUDIO.',
           'READY'
         );
       } else {
@@ -900,7 +1057,7 @@
 
   qs('#mic-btn').addEventListener('click', () => startListening({ autoFollowUp: state.liveSession }));
 
-  qsa('.q-chip, [data-cmd]').forEach((btn) => {
+  qsa('.q-chip[data-cmd], [data-cmd]').forEach((btn) => {
     btn.addEventListener('click', () => sendCommand(btn.dataset.cmd || btn.textContent, true));
   });
 
@@ -912,7 +1069,6 @@
   qs('#combat-btn').addEventListener('click', toggleCombat);
   qs('#set-combat-btn').addEventListener('click', toggleCombat);
 
-  // Settings: Voice / Hands-Free / Language
   function syncSettingsToggles() {
     const vBtn = qs('#set-voice-btn');
     vBtn.textContent = state.voiceEnabled ? 'ON' : 'OFF';
@@ -944,7 +1100,6 @@
     localStorage.setItem('jarvis_voice_lang', state.voiceLang);
   });
 
-  // Settings: Native APK Controls
   qs('#set-bubble-btn').addEventListener('click', toggleLiveExperience);
   qs('#set-wake-btn').addEventListener('click', () => {
     if (!isNativeApk() || typeof window.JarvisAndroid.setWakeEnabled !== 'function') return;
@@ -994,7 +1149,6 @@
     location.href = '/';
   });
 
-  // Pairing submit
   qs('#pair-btn').addEventListener('click', async () => {
     const val = qs('#pin-input').value.trim();
     qs('#pair-err').textContent = '';

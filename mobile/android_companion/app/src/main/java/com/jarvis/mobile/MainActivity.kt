@@ -249,6 +249,7 @@ class MainActivity : AppCompatActivity() {
             put("wake_enabled", wakePref)
             put("wake_running", JarvisWakeService.isRunning)
             put("bubble_running", JarvisFloatingLiveService.isRunning)
+            put("screen_share", JarvisFloatingLiveService.isScreenShareActive)
             put("standalone", host.isBlank() || token.isBlank())
             put("server_host", host)
             put("http_port", httpPort)
@@ -457,6 +458,34 @@ class MainActivity : AppCompatActivity() {
             mainHandler.post {
                 JarvisFloatingLiveService.start(this@MainActivity, autoListen = true)
                 mainHandler.postDelayed({ pushNativeStatusToWeb() }, 200L)
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun startScreenShareLive(): Boolean {
+            val ovlOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this@MainActivity)
+            if (!ovlOk) {
+                pendingLiveAfterOverlay = true
+                mainHandler.post {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Allow 'Display over other apps' so JARVIS can share-screen & guide over any app!",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    openOverlayPermission()
+                }
+                return false
+            }
+            mainHandler.post {
+                if (!hasMicPermission()) ensureRuntimePermissions()
+                val alreadyOn = JarvisFloatingLiveService.isScreenShareActive && JarvisFloatingLiveService.isRunning
+                JarvisFloatingLiveService.start(
+                    this@MainActivity,
+                    autoListen = true,
+                    screenShare = !alreadyOn,
+                )
+                mainHandler.postDelayed({ pushNativeStatusToWeb() }, 250L)
             }
             return true
         }

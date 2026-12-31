@@ -45,7 +45,7 @@
 
     <!-- MAIN CONTENT -->
     <main class="main-stage">
-      <!-- TAB 1: VOICE & CONTINUOUS LIVE CORE -->
+      <!-- TAB 1: VOICE, SCREEN-SHARE & CONTINUOUS LIVE CORE -->
       <section id="tab-core" class="tab-view active">
         <div class="core-stage">
           <div class="core-wrap">
@@ -57,11 +57,11 @@
           <canvas id="wave-canvas" width="320" height="26"></canvas>
         </div>
 
-        <div class="quick-strip" aria-label="Live Quick Commands">
-          <button class="q-chip" data-cmd="WhatsApp kholo" type="button">Open WhatsApp</button>
-          <button class="q-chip" data-cmd="CapCut kholo" type="button">Open CapCut</button>
+        <div class="quick-strip" aria-label="Universal Voice Shortcuts">
+          <button class="q-chip accent-chip" id="suggest-next-chip" type="button">💡 Suggest Next</button>
+          <button class="q-chip" data-cmd="WhatsApp kholo" type="button">WhatsApp</button>
+          <button class="q-chip" data-cmd="CapCut kholo" type="button">CapCut</button>
           <button class="q-chip" data-cmd="Scroll down" type="button">Scroll ↓</button>
-          <button class="q-chip" data-cmd="Read screen" type="button">Scan Screen</button>
           <button class="q-chip" data-cmd="Send karo" type="button">Send</button>
           <button class="q-chip" data-cmd="Back" type="button">Back</button>
         </div>
@@ -73,40 +73,46 @@
 
         <form id="cmd-form" class="cmd-bar">
           <button id="mic-btn" class="mic-btn" type="button" title="Single Voice Turn">🎙</button>
-          <input id="cmd-input" type="text" autocomplete="off" placeholder="Speak or ask JARVIS…" />
+          <input id="cmd-input" type="text" autocomplete="off" placeholder="Ask or speak command…" />
+          <button id="screen-share-btn" class="share-dock-btn" type="button" title="Screen Share & Get Next-Step Suggestions">🖥</button>
           <button id="live-dock-btn" class="live-dock-btn" type="button" title="Gemini-Style Continuous Live Voice Over Apps">
             <span class="live-bars"><i></i><i></i><i></i><i></i></span>
             <span class="live-txt">LIVE</span>
           </button>
           <button class="send-btn" type="submit" aria-label="Send">➤</button>
         </form>
-        <div class="voice-hint" id="voice-status">Tap LIVE for continuous voice over WhatsApp, CapCut &amp; all apps</div>
+        <div class="voice-hint" id="voice-status">Tap LIVE to talk &amp; control any app • Tap 🖥 for Screen Share suggestions</div>
       </section>
 
-      <!-- TAB 2: AI VIDEO STUDIO & CAPCUT COPILOT -->
+      <!-- TAB 2: MULTI-CLIP VIDEO STUDIO & ANY-APP CO-PILOT -->
       <section id="tab-studio" class="tab-view">
         <div class="studio-wrap">
           <div class="glass-card studio-card">
             <div class="card-head-row">
               <div>
-                <div class="card-kicker">STYLE-MATCH VIDEO STUDIO</div>
-                <h3 class="card-title">Reference Match Auto-Edit</h3>
+                <div class="card-kicker">MULTI-CLIP AUTO-CROP &amp; EDIT STUDIO</div>
+                <h3 class="card-title">Rank 4–5+ Clips &amp; Match Style</h3>
               </div>
               <span class="pill" id="studio-engine-pill">READY</span>
             </div>
-            <p class="muted tiny">Upload a Reference Video (to copy cuts, aspect ratio, color grade &amp; beat pace) + your Raw Target Video.</p>
+            <p class="muted tiny">Upload an optional Reference Video + <b>4–5 or more Raw Clips</b>. Agent auto-crops, scores sharpest best moments, edits the montage, and saves individual cropped clips so you can edit further yourself.</p>
 
             <div class="upload-grid">
               <label class="drop-tile" for="ref-video-input">
-                <span class="drop-tag">1. REFERENCE CLIP</span>
-                <span class="drop-name" id="ref-file-label">Pick Reference Video (.mp4)</span>
+                <span class="drop-tag">1. REFERENCE STYLE (OPT)</span>
+                <span class="drop-name" id="ref-file-label">Pick Reference (.mp4)</span>
                 <input id="ref-video-input" type="file" accept="video/*" class="hidden-file" />
               </label>
               <label class="drop-tile" for="target-video-input">
-                <span class="drop-tag">2. YOUR RAW VIDEO</span>
-                <span class="drop-name" id="target-file-label">Pick Target Video (.mp4)</span>
-                <input id="target-video-input" type="file" accept="video/*" class="hidden-file" />
+                <span class="drop-tag">2. YOUR RAW CLIPS (4–5+)</span>
+                <span class="drop-name" id="target-file-label">Pick Multiple Videos…</span>
+                <input id="target-video-input" type="file" accept="video/*" multiple class="hidden-file" />
               </label>
+            </div>
+
+            <div class="studio-meta-bar">
+              <span id="target-batch-count" class="muted tiny">0 raw clips queued</span>
+              <button id="clear-batch-btn" class="mini-link-btn hidden" type="button">Clear Clips</button>
             </div>
 
             <label class="switch-row">
@@ -114,7 +120,7 @@
               <input id="use-ref-audio-chk" type="checkbox" />
             </label>
 
-            <button id="render-match-btn" class="btn-primary" type="button">AUTO-EDIT VIDEO LIKE REFERENCE</button>
+            <button id="render-match-btn" class="btn-primary" type="button">RANK BEST CLIPS, CROP &amp; AUTO-EDIT</button>
             <div id="studio-status" class="muted tiny status-line"></div>
 
             <div id="blueprint-box" class="blueprint-box hidden">
@@ -123,28 +129,31 @@
               <ul id="bp-recipe" class="bp-recipe"></ul>
             </div>
 
+            <div id="clip-rankings-box" class="rankings-box hidden">
+              <div class="bp-head">CLIP QUALITY SCORECARD &amp; EDITABLE CROPS</div>
+              <div id="clip-rankings-list" class="rankings-list"></div>
+            </div>
+
             <div id="render-preview-box" class="render-preview hidden">
               <video id="rendered-video-player" controls playsinline></video>
-              <a id="download-render-btn" class="btn-primary download-link" download>⬇ SAVE EDITED VIDEO (.MP4)</a>
+              <a id="download-render-btn" class="btn-primary download-link" download>⬇ SAVE FINAL AUTO-EDITED VIDEO (.MP4)</a>
             </div>
           </div>
 
           <div class="glass-card studio-card">
             <div class="card-head-row">
               <div>
-                <div class="card-kicker">CAPCUT LIVE OVERLAY AGENT</div>
-                <h3 class="card-title">Edit Inside CapCut By Voice</h3>
+                <div class="card-kicker">ANY-APP LIVE SCREEN CO-PILOT</div>
+                <h3 class="card-title">Control &amp; Guide Over Any App</h3>
               </div>
-              <span class="pill ok">LIVE ORB</span>
+              <span class="pill ok">UNIVERSAL</span>
             </div>
-            <p class="muted tiny">Tap <b>Start Live Orb</b>, open CapCut, then keep speaking step-by-step: <i>"New project"</i>, <i>"Split"</i>, <i>"Scroll left"</i>, <i>"Auto captions"</i>, <i>"Filter lagao"</i>, <i>"Export"</i>.</p>
+            <p class="muted tiny">CapCut is just one example — enable <b>Live Orb + Screen Share</b> to open &amp; operate ANY app by voice (CapCut, WhatsApp, Instagram, YouTube, VN, Amazon, Gallery) and ask <i>"Aage kya karu?"</i> anytime.</p>
             <div class="capcut-btn-grid">
-              <button class="btn-soft" id="cc-open-btn" type="button">Open CapCut</button>
               <button class="btn-soft accent" id="cc-bubble-btn" type="button">Start Live Orb</button>
-              <button class="btn-soft" data-cmd="CapCut split" type="button">Tap Split</button>
-              <button class="btn-soft" data-cmd="CapCut auto captions" type="button">Auto Captions</button>
-              <button class="btn-soft" data-cmd="CapCut filter" type="button">Filters</button>
-              <button class="btn-soft" data-cmd="CapCut export" type="button">Tap Export</button>
+              <button class="btn-soft accent" id="cc-share-btn" type="button">Start Screen Share</button>
+              <button class="btn-soft" id="cc-open-btn" type="button">Open CapCut Example</button>
+              <button class="btn-soft" data-cmd="Aage kya karu suggest karo" type="button">Suggest Next Step</button>
             </div>
           </div>
         </div>
@@ -211,7 +220,7 @@
             <div class="setting-row">
               <div>
                 <div class="s-name">Accessibility UI Agent</div>
-                <div class="s-desc" id="set-acc-status">Required to tap, scroll &amp; type inside apps</div>
+                <div class="s-desc" id="set-acc-status">Required to read screen, tap, scroll &amp; type inside any app</div>
               </div>
               <button id="set-acc-btn" class="btn-soft" type="button">Open</button>
             </div>
@@ -226,7 +235,7 @@
 
           <div class="glass-card setting-card" id="device-key-box">
             <div class="card-kicker">STANDALONE CLOUD AI KEY</div>
-            <p class="muted tiny">Stored only on your phone. Used when disconnected from a PC server.</p>
+            <p class="muted tiny">Stored only on your phone. Used for AI replies &amp; Screen-Share vision suggestions without PC.</p>
             <input id="device-gemini-key" type="password" placeholder="Gemini API Key (AIza...)" />
             <div class="row-gap">
               <button id="save-device-key-btn" class="btn-primary" type="button">SAVE KEY ON DEVICE</button>

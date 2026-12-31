@@ -6,14 +6,19 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.util.Base64
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 
 class JarvisAccessibilityService : AccessibilityService() {
 
@@ -43,6 +48,51 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
         JarvisBridgeClient.notifyStatusChanged(this)
         super.onDestroy()
+    }
+
+    fun getActivePackageName(): String =
+        rootInActiveWindow?.packageName?.toString()?.trim().orEmpty()
+
+    fun captureScreenBase64(callback: (String?) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            callback(null)
+            return
+        }
+        runCatching {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        runCatching {
+                            val hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                            screenshot.hardwareBuffer.close()
+                            if (hw == null) {
+                                callback(null)
+                                return
+                            }
+                            val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
+                            hw.recycle()
+                            val maxEdge = 720f
+                            val scale = minOf(1f, maxEdge / maxOf(soft.width, soft.height).toFloat())
+                            val scaled = if (scale < 0.99f) {
+                                val nw = (soft.width * scale).toInt().coerceAtLeast(160)
+                                val nh = (soft.height * scale).toInt().coerceAtLeast(160)
+                                Bitmap.createScaledBitmap(soft, nw, nh, true).also { soft.recycle() }
+                            } else soft
+                            val baos = ByteArrayOutputStream()
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 68, baos)
+                            scaled.recycle()
+                            callback(Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP))
+                        }.onFailure { callback(null) }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        callback(null)
+                    }
+                },
+            )
+        }.onFailure { callback(null) }
     }
 
     fun dumpInteractiveNodes(): JSONArray {
@@ -237,6 +287,18 @@ class JarvisAccessibilityService : AccessibilityService() {
                     val dir = params.optString("direction", "down").lowercase()
                     swipeDirection(dir)
                     logs.add("Scroll $dir")
+                }
+                "tap_xy" -> {
+                    val tx = params.optDouble("x", -1.0).toFloat()
+                    val ty = params.optDouble("y", -1.0).toFloat()
+                    if (tx < 0f || ty < 0f) {
+                        return JSONObject().apply {
+                            put("ok", false)
+                            put("message", "Invalid tap coordinates.")
+                        }
+                    }
+                    tapCoordinates(tx, ty)
+                    logs.add("Tapped (${tx.toInt()},${ty.toInt()})")
                 }
                 "read_screen" -> {
                     lastNodes = dumpInteractiveNodes()

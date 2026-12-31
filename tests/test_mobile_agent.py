@@ -553,9 +553,95 @@ def test_hinglish_live_voice_continuity_app_open_typing_and_no_apps_tab():
     assert r_left.handled and r_left.plan is not None
     assert r_left.plan.steps[0].params["direction"] == "left"
 
-    # Verify APPS tab removed & prominent Gemini-Live dock button added
+    # Verify APPS tab removed & prominent Gemini-Live dock + Screen Share + Multi-Clip attributes
     html = (Path(__file__).resolve().parent.parent / "mobile" / "webapp" / "index.html").read_text(encoding="utf-8")
     assert 'id="tab-apps"' not in html
     assert 'data-tab="apps"' not in html
     assert 'id="live-dock-btn"' in html
     assert 'id="bubble-btn"' in html
+    assert 'id="screen-share-btn"' in html
+    assert 'id="target-video-input" type="file" accept="video/*" multiple' in html
+
+
+def test_multi_clip_ranking_crop_export_and_screen_share_analyze(tmp_path: Path):
+    import av
+    import cv2
+    import numpy as np
+    from mobile.video_studio import render_matched_edit_multi
+
+    def _make_varied_clip(path: Path, sharp: bool, motion: bool, frames: int = 24) -> None:
+        with av.open(str(path), mode="w") as container:
+            stream = container.add_stream("mpeg4", rate=24)
+            stream.cctx.width = 480
+            stream.cctx.height = 360
+            stream.cctx.pix_fmt = "yuv420p"
+            for idx in range(frames):
+                img = np.full((360, 480, 3), 120, dtype=np.uint8)
+                cx = 120 + (idx * 10 if motion else 0)
+                if sharp:
+                    cv2.rectangle(img, (cx % 320, 60), ((cx % 320) + 120, 280), (40, 230, 190), -1)
+                    cv2.putText(img, f"F{idx}", (40, 310), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (255, 255, 255), 3)
+                else:
+                    img[:] = (35, 35, 40)
+                vf = av.VideoFrame.from_ndarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB), format="rgb24")
+                for pkt in stream.encode(vf):
+                    container.mux(pkt)
+            for pkt in stream.encode():
+                container.mux(pkt)
+
+    clips = [
+        tmp_path / "c1_dark_flat.mp4",
+        tmp_path / "c2_sharp_action.mp4",
+        tmp_path / "c3_sharp_static.mp4",
+        tmp_path / "c4_sharp_motion2.mp4",
+        tmp_path / "c5_flat2.mp4",
+    ]
+    _make_varied_clip(clips[0], sharp=False, motion=False)
+    _make_varied_clip(clips[1], sharp=True, motion=True)
+    _make_varied_clip(clips[2], sharp=True, motion=False)
+    _make_varied_clip(clips[3], sharp=True, motion=True)
+    _make_varied_clip(clips[4], sharp=False, motion=False)
+
+    out_montage = tmp_path / "multi_edit.mp4"
+    res = render_matched_edit_multi(clips, None, out_montage, export_best_clips=True)
+    assert res["ok"] is True
+    assert res["clips_evaluated"] == 5
+    assert len(res["rankings"]) == 5
+    assert out_montage.is_file()
+    # Dynamic sharp clips must outrank dark static clips!
+    assert res["rankings"][0]["score"] > res["rankings"][-1]["score"]
+    assert res["rankings"][0]["file"] in ("c2_sharp_action.mp4", "c4_sharp_motion2.mp4")
+    # Every ranked clip gets its own individual cropped MP4 for manual editing
+    assert (tmp_path / res["rankings"][0]["cropped_file"]).is_file()
+
+    # Screen Share /api/screen/analyze endpoint check
+    settings = JarvisSettings(ai_provider="ollama", mobile_bridge_enabled=True)
+    coordinator = PhoneAgentCoordinator(assistant=None, settings=settings)
+    server = JarvisMobileServer(
+        coordinator=coordinator,
+        host="127.0.0.1",
+        http_port=0,
+        ws_port=0,
+        pairing_path=tmp_path / "pair_share.json",
+    )
+    http_port, _ = server.start()
+    try:
+        base_url = f"http://127.0.0.1:{http_port}"
+        unauth_c, _ = _http_json(f"{base_url}/api/screen/analyze", method="POST", body={"question": "next?"})
+        assert unauth_c == 401
+
+        code, share_res = _http_json(
+            f"{base_url}/api/screen/analyze",
+            method="POST",
+            body={
+                "question": "Aage kya karu?",
+                "active_app": "com.lemon.lvoverseas",
+                "nodes": [{"label": "Split"}, {"label": "Auto captions"}, {"label": "Export"}],
+            },
+            token=server.credentials.token,
+        )
+        assert code == 200 and share_res["ok"] is True
+        assert "Split" in share_res["suggestion"]
+        assert share_res["next_command"] == "tap Split"
+    finally:
+        server.stop()

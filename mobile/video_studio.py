@@ -329,6 +329,40 @@ def _apply_style_grade(
     return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
 
 
+def _encode_bgr_frames_to_mp4(
+    frames_iter: Any,
+    out_path: Path,
+    out_w: int,
+    out_h: int,
+    out_fps: float,
+) -> str:
+    """Encode BGR numpy frames to H.264/MPEG4 MP4 cleanly using PyAV without deprecation warnings."""
+    codec_used = "mpeg4"
+    frames_list = list(frames_iter)
+    for candidate_codec in ("libx264", "mpeg4"):
+        try:
+            with av.open(str(out_path), mode="w") as container:
+                stream = container.add_stream(candidate_codec, rate=int(round(out_fps)))
+                stream.cctx.width = out_w
+                stream.cctx.height = out_h
+                stream.cctx.pix_fmt = "yuv420p"
+
+                for styled in frames_list:
+                    rgb = cv2.cvtColor(styled, cv2.COLOR_BGR2RGB)
+                    vframe = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+                    for pkt in stream.encode(vframe):
+                        container.mux(pkt)
+                for pkt in stream.encode():
+                    container.mux(pkt)
+            codec_used = candidate_codec
+            return codec_used
+        except Exception as exc:
+            logger.debug("Codec %s unavailable (%s); trying next.", candidate_codec, exc)
+    if not out_path.is_file():
+        raise RuntimeError("Failed to encode rendered video stream.")
+    return codec_used
+
+
 def _mux_audio_into_mp4(
     raw_video_path: Path,
     audio_source_path: Path | None,
@@ -346,9 +380,9 @@ def _mux_audio_into_mp4(
             with av.open(str(raw_video_path)) as vin, av.open(str(final_output_path), mode="w") as out:
                 v_in = vin.streams.video[0]
                 v_out = out.add_stream(v_in.codec_context.name, rate=v_in.average_rate or 30)
-                v_out.width = v_in.width
-                v_out.height = v_in.height
-                v_out.pix_fmt = "yuv420p"
+                v_out.cctx.width = v_in.width
+                v_out.cctx.height = v_in.height
+                v_out.cctx.pix_fmt = "yuv420p"
 
                 a_in = ain.streams.audio[0]
                 a_out = out.add_stream("aac", rate=44100)
@@ -380,119 +414,263 @@ def _mux_audio_into_mp4(
         return False
 
 
-def render_matched_edit(
-    target_path: str | Path,
-    blueprint: VideoEditBlueprint | dict[str, Any],
-    output_path: str | Path,
-    reference_audio_path: str | Path | None = None,
-    use_reference_audio: bool = False,
-) -> dict[str, Any]:
-    """Render an automatically paced, cropped, and color-graded edit matching reference blueprint."""
-    t0 = time.perf_counter()
-    src = Path(target_path)
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    bp = VideoEditBlueprint(**blueprint) if isinstance(blueprint, dict) else blueprint
+def default_blueprint() -> VideoEditBlueprint:
+    """Smart vertical 9:16 highlight blueprint used when user drops raw clips without a reference video."""
+    return VideoEditBlueprint(
+        ref_file="auto_reels_blueprint",
+        width=720,
+        height=1280,
+        fps=30.0,
+        duration_s=12.0,
+        aspect_label="9:16 Vertical (Reels/Shorts/CapCut)",
+        cut_timestamps_s=[0.0, 1.5, 3.0, 4.5, 6.0, 7.5, 9.0, 10.5],
+        segment_durations_s=[1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5],
+        avg_cut_duration_s=1.5,
+        pacing_style="Dynamic Beat-Synced Montage",
+        mean_luma=126.0,
+        contrast_std=52.0,
+        saturation_mean=110.0,
+        warmth_rb_ratio=1.04,
+        channel_means_bgr=[124.0, 126.0, 130.0],
+        color_mood="Vibrant Natural Contrast",
+        has_audio=False,
+        beat_peaks_s=[],
+        capcut_recipe=[
+            "Ratio -> 9:16 Vertical Reels default (no reference uploaded)",
+            "Cut Cadence -> 1.5s highlight montage prioritizing sharpest dynamic clips",
+        ],
+    )
 
-    cap = cv2.VideoCapture(str(src))
+
+def evaluate_candidate_clip(
+    src_path: Path,
+    blueprint: VideoEditBlueprint,
+    out_w: int,
+    out_h: int,
+    max_frames: int = 900,
+) -> dict[str, Any]:
+    """Crop a candidate clip to target ratio and score sharpness, action motion, exposure, and style fit."""
+    cap = cv2.VideoCapture(str(src_path))
     if not cap.isOpened():
-        raise ValueError(f"Unable to open target video: {src.name}")
+        raise ValueError(f"Unable to open target video: {src_path.name}")
 
     try:
         src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
         if src_fps <= 1.0 or src_fps > 120.0:
             src_fps = 30.0
-        src_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
-        # Target output canvas aligned to reference aspect orientation, capped at mobile-fast 720p edge
-        if bp.height > bp.width:
-            out_w, out_h = 720, 1280
-        elif bp.width == bp.height:
-            out_w, out_h = 720, 720
-        else:
-            out_w, out_h = 1280, 720
-        # Ensure even dimensions for YUV420
-        out_w -= out_w % 2
-        out_h -= out_h % 2
-        out_fps = round(min(30.0, max(20.0, bp.fps or src_fps)), 2)
-
-        # Read source frames (cap cleanly at 1800 frames / 60s for snappy mobile responsiveness)
         src_frames: list[np.ndarray] = []
-        while len(src_frames) < 1800:
+        frame_scores: list[float] = []
+        sharp_vals: list[float] = []
+        motion_vals: list[float] = []
+        light_vals: list[float] = []
+        prev_gray: np.ndarray | None = None
+
+        while len(src_frames) < max_frames:
             ok, fr = cap.read()
             if not ok or fr is None:
                 break
-            src_frames.append(_center_crop_resize(fr, out_w, out_h))
+            cropped = _center_crop_resize(fr, out_w, out_h)
+            src_frames.append(cropped)
+
+            # Evaluate quality every 4th frame cleanly for fast scoring
+            if len(src_frames) % 4 == 1:
+                tiny = cv2.resize(cropped, (160, 224) if out_h >= out_w else (224, 160), interpolation=cv2.INTER_AREA)
+                gray = cv2.cvtColor(tiny, cv2.COLOR_BGR2GRAY)
+                sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                sharp_norm = min(100.0, sharp / 4.5)
+
+                mean_luma = float(np.mean(gray))
+                # Best exposure around midtone 95..165
+                light_norm = max(15.0, 100.0 - abs(mean_luma - 128.0) * 0.72)
+
+                if prev_gray is not None:
+                    diff = float(np.mean(cv2.absdiff(gray, prev_gray)))
+                    # Sweet spot motion 4..26; reward dynamic movement, lightly penalize extreme blur/shake
+                    motion_norm = min(100.0, diff * 4.5) if diff <= 26.0 else max(35.0, 100.0 - (diff - 26.0) * 2.2)
+                else:
+                    motion_norm = 55.0
+                prev_gray = gray
+
+                composite = 0.42 * sharp_norm + 0.33 * motion_norm + 0.25 * light_norm
+                sharp_vals.append(sharp_norm)
+                motion_vals.append(motion_norm)
+                light_vals.append(light_norm)
+                frame_scores.append(composite)
+            else:
+                frame_scores.append(frame_scores[-1] if frame_scores else 60.0)
     finally:
         cap.release()
 
     if not src_frames:
-        raise ValueError(f"Target video {src.name} contained zero readable frames.")
+        raise ValueError(f"Target video {src_path.name} contained zero readable frames.")
 
-    total_src = len(src_frames)
-    src_dur = total_src / src_fps
-    desired_dur = min(max(1.5, bp.duration_s), max(2.0, src_dur * 1.15), 45.0)
+    total_n = len(src_frames)
+    dur_s = round(total_n / src_fps, 2)
+    win_len = max(8, min(total_n, int(round(max(1.2, blueprint.avg_cut_duration_s) * src_fps))))
+
+    best_start = 0
+    best_win_score = -1.0
+    if total_n > win_len:
+        step = max(1, win_len // 4)
+        for st in range(0, total_n - win_len + 1, step):
+            avg_s = sum(frame_scores[st : st + win_len]) / win_len
+            if avg_s > best_win_score:
+                best_win_score = avg_s
+                best_start = st
+    else:
+        best_win_score = sum(frame_scores) / max(1, len(frame_scores))
+
+    avg_sharp = round(float(np.mean(sharp_vals)) if sharp_vals else 55.0, 1)
+    avg_motion = round(float(np.mean(motion_vals)) if motion_vals else 55.0, 1)
+    avg_light = round(float(np.mean(light_vals)) if light_vals else 65.0, 1)
+    overall = round(min(99.0, max(20.0, 0.45 * best_win_score + 0.55 * (sum(frame_scores) / max(1, len(frame_scores))))), 1)
+
+    if overall >= 78.0:
+        verdict = "Top Pick • Sharp & Dynamic"
+    elif overall >= 62.0:
+        verdict = "Good Shot • Balanced Lighting"
+    elif overall >= 46.0:
+        verdict = "Usable Cut • Subtle Motion"
+    else:
+        verdict = "Low Light / Soft Focus"
+
+    return {
+        "file": src_path.name,
+        "path": src_path,
+        "fps": src_fps,
+        "frames": src_frames,
+        "score": overall,
+        "sharpness": avg_sharp,
+        "motion": avg_motion,
+        "lighting": avg_light,
+        "verdict": verdict,
+        "duration_s": dur_s,
+        "best_start_idx": best_start,
+        "best_end_idx": min(total_n, best_start + win_len),
+        "best_window_s": [round(best_start / src_fps, 2), round(min(total_n, best_start + win_len) / src_fps, 2)],
+    }
+
+
+def render_matched_edit_multi(
+    target_paths: list[str | Path],
+    blueprint: VideoEditBlueprint | dict[str, Any] | None,
+    output_path: str | Path,
+    reference_audio_path: str | Path | None = None,
+    use_reference_audio: bool = False,
+    export_best_clips: bool = True,
+) -> dict[str, Any]:
+    """Rank 1..N raw clips by visual quality, auto-crop best segments into final edit + individual editable clips."""
+    if not target_paths:
+        raise ValueError("Please upload at least 1 raw target video.")
+
+    t0 = time.perf_counter()
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    bp = (
+        default_blueprint()
+        if blueprint is None
+        else (VideoEditBlueprint(**blueprint) if isinstance(blueprint, dict) else blueprint)
+    )
+
+    if bp.height > bp.width:
+        out_w, out_h = 720, 1280
+    elif bp.width == bp.height:
+        out_w, out_h = 720, 720
+    else:
+        out_w, out_h = 1280, 720
+    out_w -= out_w % 2
+    out_h -= out_h % 2
+    out_fps = round(min(30.0, max(20.0, bp.fps or 30.0)), 2)
+
+    candidates = [evaluate_candidate_clip(Path(p), bp, out_w, out_h, max_frames=900) for p in target_paths]
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+
+    # Export individual best-cropped clips so the user can also edit any clip manually in CapCut/VN
+    rankings_summary: list[dict[str, Any]] = []
+    if export_best_clips:
+        for rank_idx, cand in enumerate(candidates[:6], start=1):
+            st = cand["best_start_idx"]
+            en = cand["best_end_idx"]
+            graded_clip = [_apply_style_grade(cand["frames"][i], bp, zoom_factor=1.0) for i in range(st, en)]
+            clip_name = f"clip_rank{rank_idx}_{Path(cand['file']).stem}_{int(time.time())}.mp4"
+            clip_out = out.parent / clip_name
+            tmp_clip = clip_out.with_name(f".tmp_{clip_out.stem}.mp4")
+            _encode_bgr_frames_to_mp4(graded_clip, tmp_clip, out_w, out_h, out_fps)
+            clip_dur = len(graded_clip) / out_fps
+            if not _mux_audio_into_mp4(tmp_clip, cand["path"], clip_out, clip_dur):
+                tmp_clip.replace(clip_out)
+            elif tmp_clip.exists():
+                tmp_clip.unlink(missing_ok=True)
+            rankings_summary.append({
+                "rank": rank_idx,
+                "file": cand["file"],
+                "score": cand["score"],
+                "verdict": cand["verdict"],
+                "sharpness": cand["sharpness"],
+                "motion": cand["motion"],
+                "lighting": cand["lighting"],
+                "best_window_s": cand["best_window_s"],
+                "cropped_file": clip_name,
+            })
+    else:
+        for rank_idx, cand in enumerate(candidates, start=1):
+            rankings_summary.append({
+                "rank": rank_idx,
+                "file": cand["file"],
+                "score": cand["score"],
+                "verdict": cand["verdict"],
+                "sharpness": cand["sharpness"],
+                "motion": cand["motion"],
+                "lighting": cand["lighting"],
+                "best_window_s": cand["best_window_s"],
+                "cropped_file": "",
+            })
+
+    # Assemble final reference-paced montage picking strongest clips prominently
+    active_pool = [c for c in candidates if c["score"] >= 42.0] or candidates[:1]
+    total_avail_dur = sum(c["duration_s"] for c in active_pool)
+    desired_dur = min(max(1.5, bp.duration_s), max(2.0, total_avail_dur * 1.1), 45.0)
     desired_frames = max(12, int(round(desired_dur * out_fps)))
 
-    # Build montage timeline matching reference cut segment rhythm across target video
-    seg_durs = bp.segment_durations_s or [2.0]
-    chosen_indices: list[int] = []
+    seg_durs = bp.segment_durations_s or [1.5]
+    rendered_bgr: list[np.ndarray] = []
     cut_boundaries: set[int] = {0}
-    n_segs = len(seg_durs)
     cur_out = 0
     seg_idx = 0
+
     while cur_out < desired_frames:
-        seg_sec = seg_durs[seg_idx % n_segs]
-        seg_frames = max(6, int(round(seg_sec * out_fps)))
-        seg_frames = min(seg_frames, desired_frames - cur_out)
-        # Pick distinct source anchor per segment so montage captures diverse moments
-        anchor_ratio = ((seg_idx * 0.6180339) % 1.0)
-        start_src_idx = int(anchor_ratio * max(0, total_src - 2))
+        cand = active_pool[seg_idx % len(active_pool)]
+        frames = cand["frames"]
+        c_fps = cand["fps"]
+        c_len = len(frames)
+        seg_sec = seg_durs[seg_idx % len(seg_durs)]
+        seg_frames = max(6, min(int(round(seg_sec * out_fps)), desired_frames - cur_out))
+
+        # Anchor inside the highest-scored highlight window first, then diversify
+        if seg_idx < len(active_pool):
+            start_idx = cand["best_start_idx"]
+        else:
+            anchor_ratio = ((seg_idx * 0.6180339) % 1.0)
+            start_idx = int(anchor_ratio * max(0, c_len - 2))
+
         cut_boundaries.add(cur_out)
         for k in range(seg_frames):
-            # Subtle speed match via index step
-            src_i = (start_src_idx + int(round(k * (src_fps / out_fps)))) % total_src
-            chosen_indices.append(src_i)
+            src_i = (start_idx + int(round(k * (c_fps / out_fps)))) % c_len
+            zoom = 1.045 - 0.007 * k if k <= 5 else 1.0
+            rendered_bgr.append(_apply_style_grade(frames[src_i], bp, zoom_factor=zoom))
             cur_out += 1
         seg_idx += 1
 
-    # Encode video stream cleanly with PyAV (auto tries libx264 then mpeg4)
     tmp_video = out.with_name(f".tmp_{out.stem}.mp4")
-    codec_used = "mpeg4"
-    for candidate_codec in ("libx264", "mpeg4"):
-        try:
-            with av.open(str(tmp_video), mode="w") as container:
-                stream = container.add_stream(candidate_codec, rate=int(round(out_fps)))
-                stream.width = out_w
-                stream.height = out_h
-                stream.pix_fmt = "yuv420p"
+    codec_used = _encode_bgr_frames_to_mp4(rendered_bgr, tmp_video, out_w, out_h, out_fps)
 
-                for out_i, src_i in enumerate(chosen_indices):
-                    # Subtle punch zoom right at every cut boundary (decays smoothly over 6 frames)
-                    near_cut = min((abs(out_i - c) for c in cut_boundaries if c <= out_i), default=99)
-                    zoom = 1.045 - 0.007 * near_cut if near_cut <= 5 else 1.0
-                    styled = _apply_style_grade(src_frames[src_i], bp, zoom_factor=zoom)
-                    rgb = cv2.cvtColor(styled, cv2.COLOR_BGR2RGB)
-                    vframe = av.VideoFrame.from_ndarray(rgb, format="rgb24")
-                    for pkt in stream.encode(vframe):
-                        container.mux(pkt)
-                for pkt in stream.encode():
-                    container.mux(pkt)
-            codec_used = candidate_codec
-            break
-        except Exception as exc:
-            logger.debug("Codec %s unavailable (%s); trying next.", candidate_codec, exc)
-
-    if not tmp_video.is_file():
-        raise RuntimeError("Failed to encode rendered video stream.")
-
-    audio_src: Path | None = None
-    if use_reference_audio and reference_audio_path:
-        audio_src = Path(reference_audio_path)
-    else:
-        audio_src = src
-
-    actual_dur = len(chosen_indices) / out_fps
+    audio_src: Path | None = (
+        Path(reference_audio_path)
+        if use_reference_audio and reference_audio_path
+        else active_pool[0]["path"]
+    )
+    actual_dur = len(rendered_bgr) / out_fps
     muxed = _mux_audio_into_mp4(tmp_video, audio_src, out, actual_dur)
     if not muxed:
         tmp_video.replace(out)
@@ -508,11 +686,31 @@ def render_matched_edit(
         "height": out_h,
         "fps": out_fps,
         "duration_s": round(actual_dur, 2),
-        "frames_rendered": len(chosen_indices),
+        "frames_rendered": len(rendered_bgr),
         "segments_matched": len(cut_boundaries),
+        "clips_evaluated": len(candidates),
         "audio_source": "reference" if (muxed and use_reference_audio) else ("target" if muxed else "none"),
         "codec": codec_used,
         "render_ms": elapsed_ms,
         "color_mood": bp.color_mood,
         "pacing_style": bp.pacing_style,
+        "rankings": rankings_summary,
     }
+
+
+def render_matched_edit(
+    target_path: str | Path,
+    blueprint: VideoEditBlueprint | dict[str, Any] | None,
+    output_path: str | Path,
+    reference_audio_path: str | Path | None = None,
+    use_reference_audio: bool = False,
+) -> dict[str, Any]:
+    """Single-clip convenience wrapper delegating to multi-clip highlight matcher."""
+    return render_matched_edit_multi(
+        target_paths=[target_path],
+        blueprint=blueprint,
+        output_path=output_path,
+        reference_audio_path=reference_audio_path,
+        use_reference_audio=use_reference_audio,
+        export_best_clips=False,
+    )

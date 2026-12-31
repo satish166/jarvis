@@ -60,13 +60,19 @@ class JarvisFloatingLiveService : Service() {
         const val NOTIF_ID = 4042
         const val ACTION_STOP = "com.jarvis.mobile.LIVE_BUBBLE_STOP"
         const val ACTION_START_LIVE = "com.jarvis.mobile.LIVE_BUBBLE_START_LIVE"
+        const val ACTION_TOGGLE_SCREEN_SHARE = "com.jarvis.mobile.LIVE_BUBBLE_SCREEN_SHARE"
         const val EXTRA_AUTO_LISTEN = "auto_listen"
+        const val EXTRA_SCREEN_SHARE = "screen_share"
 
         @Volatile
         var isRunning: Boolean = false
             private set
 
-        fun start(context: Context, autoListen: Boolean = true): Boolean {
+        @Volatile
+        var isScreenShareActive: Boolean = false
+            private set
+
+        fun start(context: Context, autoListen: Boolean = true, screenShare: Boolean = false): Boolean {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
                 return false
             }
@@ -75,6 +81,7 @@ class JarvisFloatingLiveService : Service() {
                     action = ACTION_START_LIVE
                     putExtra(EXTRA_AUTO_LISTEN, true)
                 }
+                putExtra(EXTRA_SCREEN_SHARE, screenShare)
             }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -100,6 +107,8 @@ class JarvisFloatingLiveService : Service() {
     private var stateBadgeTxt: TextView? = null
     private var transcriptTxt: TextView? = null
     private var talkBtn: Button? = null
+    private var screenShareBtn: Button? = null
+    private var screenShareEnabled: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -144,6 +153,15 @@ class JarvisFloatingLiveService : Service() {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
+        }
+        val reqScreen = intent?.getBooleanExtra(EXTRA_SCREEN_SHARE, false) == true
+        if (intent?.action == ACTION_TOGGLE_SCREEN_SHARE || reqScreen) {
+            val next = if (intent?.action == ACTION_TOGGLE_SCREEN_SHARE) !screenShareEnabled else true
+            setScreenShareMode(next)
+            setCardOpen(true)
+            if (next) {
+                triggerScreenSuggestion()
+            }
         }
         val autoListen = intent?.action == ACTION_START_LIVE || (intent?.getBooleanExtra(EXTRA_AUTO_LISTEN, false) == true)
         if (autoListen) {
@@ -347,9 +365,10 @@ class JarvisFloatingLiveService : Service() {
         }
         talkBtn = tBtn
 
-        val screenBtn = makePillButton("Scan UI", "#14223B", "#67E8F9", weight = 0.85f) {
-            inspectScreen()
+        val screenBtn = makePillButton("Share", "#14223B", "#67E8F9", weight = 0.9f) {
+            toggleScreenShare()
         }
+        screenShareBtn = screenBtn
 
         val exitBtn = makePillButton("Close", "#2A121C", "#FDA4AF", weight = 0.7f) {
             stopSelf()
@@ -550,7 +569,9 @@ class JarvisFloatingLiveService : Service() {
         mainHandler.postDelayed({
             if (!isRunning || !isListening) return@postDelayed
             runCatching {
-                runCatching { recognizer?.destroy() }
+                val old = recognizer
+                recognizer = null
+                mainHandler.post { runCatching { old?.destroy() } }
                 recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                     setRecognitionListener(object : RecognitionListener {
                         override fun onReadyForSpeech(params: Bundle?) {}
@@ -560,15 +581,16 @@ class JarvisFloatingLiveService : Service() {
                         override fun onEndOfSpeech() {}
                         override fun onError(error: Int) {
                             isListening = false
-                            runCatching { recognizer?.destroy() }
+                            val stale = recognizer
                             recognizer = null
+                            mainHandler.post { runCatching { stale?.destroy() } }
                             if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                                 continuousMode = false
                                 setOrbUiState("IDLE", "Grant Microphone permission in Android settings.")
                                 return
                             }
                             if (continuousMode && isRunning) {
-                                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 950L else 340L
+                                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 950L else 360L
                                 scheduleNextListen(backoff)
                             } else {
                                 setOrbUiState("IDLE", "Tap Talk to listen.")
@@ -620,27 +642,50 @@ class JarvisFloatingLiveService : Service() {
         }, 160L)
     }
 
-    private fun inspectScreen() {
-        val acc = JarvisAccessibilityService.instance
-        if (acc == null) {
-            setOrbUiState("IDLE", "Accessibility OFF — open JARVIS Settings to enable Accessibility.")
-            return
+    private fun setScreenShareMode(enable: Boolean) {
+        screenShareEnabled = enable
+        isScreenShareActive = enable
+        JarvisLocalEngine.screenShareActive = enable
+        mainHandler.post {
+            orbView?.screenSharing = enable
+            orbView?.invalidate()
+            screenShareBtn?.text = if (enable) "Screen:ON" else "Share"
+            screenShareBtn?.setTextColor(Color.parseColor(if (enable) "#34D399" else "#67E8F9"))
         }
-        val nodes = acc.dumpInteractiveNodes()
-        val labels = mutableListOf<String>()
-        for (i in 0 until min(nodes.length(), 8)) {
-            val lbl = nodes.optJSONObject(i)?.optString("label", "")?.trim().orEmpty()
-            if (lbl.isNotEmpty()) labels.add(lbl)
+    }
+
+    private fun toggleScreenShare() {
+        val next = !screenShareEnabled
+        setScreenShareMode(next)
+        if (next) {
+            triggerScreenSuggestion()
+        } else {
+            setOrbUiState(if (continuousMode) "LISTENING" else "IDLE", "Screen Share paused.")
         }
-        val summary = if (labels.isEmpty()) "No clickable labels on screen." else "Screen: ${labels.joinToString(" • ")}"
-        setOrbUiState("IDLE", summary)
+    }
+
+    private fun triggerScreenSuggestion() {
+        setOrbUiState("THINKING", "Reading live screen & checking next steps...")
+        ioExecutor.execute {
+            val res = JarvisLocalEngine.analyzeLiveScreen(
+                this,
+                "Look at my current screen and suggest what I should do next cleanly.",
+                allowScreenshot = true,
+            )
+            val suggestion = res.optString("suggestion", "Screen analyzed.")
+            mainHandler.post { speak(suggestion) }
+        }
     }
 
     private fun handleVoiceCommand(spoken: String) {
         setOrbUiState("THINKING", "You: \"$spoken\"")
         ioExecutor.execute {
-            val reply = executeCommandAcrossBridgeOrDevice(spoken)
-            mainHandler.post { speak(reply) }
+            val q = if (screenShareEnabled && (spoken.lowercase(Locale.ROOT).contains("suggest") || spoken.lowercase(Locale.ROOT).contains("kya"))) {
+                JarvisLocalEngine.analyzeLiveScreen(this, spoken, allowScreenshot = true).optString("suggestion")
+            } else {
+                executeCommandAcrossBridgeOrDevice(spoken)
+            }
+            mainHandler.post { speak(q) }
         }
     }
 
@@ -658,7 +703,7 @@ class JarvisFloatingLiveService : Service() {
         )
         val localObj = runCatching { JSONObject(localRaw) }.getOrNull()
         val provider = localObj?.optString("provider", "") ?: ""
-        if (provider in listOf("local-phone", "local-confirm", "local-cancel")) {
+        if (provider in listOf("local-phone", "local-confirm", "local-cancel", "gemini-vision", "screen-tree")) {
             return localObj?.optString("reply", "Done.") ?: "Done."
         }
 
@@ -719,6 +764,8 @@ class JarvisFloatingLiveService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        isScreenShareActive = false
+        JarvisLocalEngine.screenShareActive = false
         continuousMode = false
         isListening = false
         JarvisWakeService.setUiMicBusy(false)
@@ -734,6 +781,7 @@ class JarvisFloatingLiveService : Service() {
     private class LiveOrbView(context: Context) : View(context) {
         var state: String = "IDLE"
         var pulsePhase: Float = 0f
+        var screenSharing: Boolean = false
 
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -753,7 +801,7 @@ class JarvisFloatingLiveService : Service() {
                 "LISTENING" -> Color.parseColor("#34D399")
                 "THINKING" -> Color.parseColor("#FB7185")
                 "SPEAKING" -> Color.parseColor("#FBBF24")
-                else -> Color.parseColor("#22D3EE")
+                else -> if (screenSharing) Color.parseColor("#10B981") else Color.parseColor("#22D3EE")
             }
 
             bgPaint.color = Color.parseColor("#E8070D19")
