@@ -325,6 +325,12 @@ def plan_ui_navigation(action: str, detail: str = "") -> MobileActionPlan:
     elif clean_act == "scroll_up":
         steps = [MobileActionStep("scroll", {"direction": "up"})]
         summary = "Scroll up on current Android screen"
+    elif clean_act == "scroll_left":
+        steps = [MobileActionStep("scroll", {"direction": "left"})]
+        summary = "Swipe left on current Android screen"
+    elif clean_act == "scroll_right":
+        steps = [MobileActionStep("scroll", {"direction": "right"})]
+        summary = "Swipe right on current Android screen"
     elif clean_act == "back":
         steps = [MobileActionStep("global_action", {"name": "back"})]
         summary = "Press Android Back navigation"
@@ -341,7 +347,16 @@ def plan_ui_navigation(action: str, detail: str = "") -> MobileActionPlan:
         steps = [MobileActionStep("find_click", {"queries": [detail.strip()], "partial": True})]
         summary = f"Tap UI element matching '{detail.strip()}'"
     else:
-        steps = [MobileActionStep("find_input", {"queries": ["Search", "Message", "Comment", "Post"], "text": detail.strip()})]
+        steps = [
+            MobileActionStep(
+                "find_input",
+                {
+                    "queries": ["Message", "Type a message", "Add a comment", "Search", "Post", "Write a caption"],
+                    "text": detail.strip(),
+                    "fallback_any_editable": True,
+                },
+            )
+        ]
         summary = f"Type '{detail.strip()}' into focused input"
 
     return MobileActionPlan(
@@ -450,9 +465,15 @@ def parse_mobile_command(raw_text: str) -> MobileRouteResult:
 
     orig_norm = re.sub(r"\s+", " ", text).strip()
     cleaned_orig = re.sub(
-        r"\b(?:please|plz|kindly|zara|jara|bhai|sir|yaar|mere\s+phone\s+me(?:in)?|phone\s+me(?:in)?|mobile\s+me(?:in)?)\b",
-        " ",
+        r"^(?:hey|ok|hi|hello|suno)?\s*jarvis[,:\s-]*",
+        "",
         orig_norm,
+        flags=re.IGNORECASE,
+    )
+    cleaned_orig = re.sub(
+        r"\b(?:please|plz|kindly|zara|jara|bhai|sir|yaar|ab|now|mere\s+phone\s+me(?:in)?|phone\s+me(?:in)?|mobile\s+me(?:in)?)\b",
+        " ",
+        cleaned_orig,
         flags=re.IGNORECASE,
     )
     cleaned_orig = re.sub(r"\s+", " ", cleaned_orig).strip()
@@ -571,40 +592,60 @@ def parse_mobile_command(raw_text: str) -> MobileRouteResult:
                 plan=plan,
             )
 
-    # 7. Immediate UI control: scroll, back, home, read screen, tap
-    if any(k in cleaned for k in ("scroll down", "neeche scroll", "niche scroll", "swipe up")):
+    # 7. Immediate live UI control: scroll, swipe, back, home, send, type, search, tap
+    if any(k in cleaned for k in ("scroll down", "neeche scroll", "niche scroll", "neeche karo", "niche karo", "swipe up")):
         return MobileRouteResult(handled=True, reply="Scrolling down on phone.", plan=plan_ui_navigation("scroll_down"), execute_now=True)
-    if any(k in cleaned for k in ("scroll up", "upar scroll", "oopar scroll", "swipe down")):
+    if any(k in cleaned for k in ("scroll up", "upar scroll", "upar karo", "oopar scroll", "swipe down")):
         return MobileRouteResult(handled=True, reply="Scrolling up on phone.", plan=plan_ui_navigation("scroll_up"), execute_now=True)
-    if cleaned in ("back", "go back", "piche jao", "peeche jao", "back karo"):
+    if any(k in cleaned for k in ("scroll left", "swipe left", "left swipe", "left karo", "aage scroll")):
+        return MobileRouteResult(handled=True, reply="Swiping left on phone.", plan=plan_ui_navigation("scroll_left"), execute_now=True)
+    if any(k in cleaned for k in ("scroll right", "swipe right", "right swipe", "right karo", "peeche scroll")):
+        return MobileRouteResult(handled=True, reply="Swiping right on phone.", plan=plan_ui_navigation("scroll_right"), execute_now=True)
+    if cleaned in ("back", "go back", "piche jao", "peeche jao", "back karo", "back krdo", "wapas jao"):
         return MobileRouteResult(handled=True, reply="Going back.", plan=plan_ui_navigation("back"), execute_now=True)
-    if cleaned in ("home", "go home", "home screen", "home pe jao"):
+    if cleaned in ("home", "go home", "home screen", "home pe jao", "home jao"):
         return MobileRouteResult(handled=True, reply="Going to Android Home.", plan=plan_ui_navigation("home"), execute_now=True)
-    if any(k in cleaned for k in ("read screen", "screen padho", "screen pe kya", "what is on screen")):
+    if any(k in cleaned for k in ("read screen", "screen padho", "scan screen", "screen pe kya", "what is on screen")):
         return MobileRouteResult(handled=True, reply="Inspecting active phone screen elements.", plan=plan_ui_navigation("read_screen"), execute_now=True)
-    m_tap = re.match(r"^(?:tap|click|press)\s+(.+)$", cleaned, flags=re.I)
+    if cleaned in ("send", "send karo", "send krdo", "send kar do", "send dabao", "msg send karo", "message send karo"):
+        return MobileRouteResult(handled=True, reply="Tapping Send.", plan=plan_ui_navigation("tap", "Send"), execute_now=True)
+
+    m_type = re.match(r"^(?:type|write|likho|enter|msg\s+type\s*karo|message\s+likho)\s*(?:karo|krdo|kar\s*do)?\s*[:\-]?\s*(.+)$", cleaned_orig, flags=re.I)
+    if not m_type:
+        m_type = re.match(r"^(.+?)\s+(?:type\s*karo|type\s*krdo|type\s*kar\s*do|likh\s*do|likho)$", cleaned_orig, flags=re.I)
+    if m_type:
+        txt = m_type.group(1).strip(" '\"")
+        if txt:
+            return MobileRouteResult(handled=True, reply=f"Typed '{txt}' on phone.", plan=plan_ui_navigation("type", txt), execute_now=True)
+
+    m_tap = re.match(r"^(?:tap|click|press|dabao|select)\s+(?:on\s+)?(.+)$", cleaned, flags=re.I)
+    if not m_tap:
+        m_tap = re.match(r"^(.+?)\s+(?:par|pe|pr|ko)?\s*(?:tap\s*karo|click\s*karo|click\s*krdo|dabao|daba\s*do|select\s*karo)$", cleaned, flags=re.I)
     if m_tap:
         target = m_tap.group(1).strip(" '\"")
-        return MobileRouteResult(handled=True, reply=f"Tapping '{target}' on phone.", plan=plan_ui_navigation("tap", target), execute_now=True)
+        if target:
+            return MobileRouteResult(handled=True, reply=f"Tapping '{target}' on phone.", plan=plan_ui_navigation("tap", target), execute_now=True)
 
     # 7b. Live CapCut editor UI control (for floating Live Bubble while CapCut is open)
-    if any(k in cleaned for k in ("split", "cut clip", "clip split")) and any(k in cleaned for k in ("capcut", "clip", "video", "timeline")):
+    if any(k in cleaned for k in ("split", "cut clip", "clip split")) and (any(k in cleaned for k in ("capcut", "clip", "video", "timeline")) or cleaned == "split"):
         return MobileRouteResult(handled=True, reply="Tapping Split in CapCut.", plan=plan_ui_navigation("tap", "Split"), execute_now=True)
-    if any(k in cleaned for k in ("auto caption", "captions lagao", "subtitle")) and any(k in cleaned for k in ("capcut", "video", "lagao", "add")):
+    if any(k in cleaned for k in ("auto caption", "captions lagao", "subtitle", "captions")):
         return MobileRouteResult(handled=True, reply="Opening Auto Captions in CapCut.", plan=plan_ui_navigation("tap", "Auto captions"), execute_now=True)
-    if any(k in cleaned for k in ("capcut export", "export video", "video export")):
+    if any(k in cleaned for k in ("capcut export", "export video", "video export")) or cleaned == "export":
         return MobileRouteResult(handled=True, reply="Tapping Export in CapCut.", plan=plan_ui_navigation("tap", "Export"), execute_now=True)
-    if any(k in cleaned for k in ("capcut new project", "new project capcut")):
+    if any(k in cleaned for k in ("capcut new project", "new project capcut", "new project")):
         return MobileRouteResult(handled=True, reply="Starting New Project in CapCut.", plan=plan_ui_navigation("tap", "New project"), execute_now=True)
-    if any(k in cleaned for k in ("capcut filter", "filter lagao capcut")):
+    if "filter" in cleaned and any(k in cleaned for k in ("capcut", "lagao", "filter", "filters")):
         return MobileRouteResult(handled=True, reply="Opening Filters in CapCut.", plan=plan_ui_navigation("tap", "Filters"), execute_now=True)
-    if any(k in cleaned for k in ("capcut adjust", "color grade capcut")):
+    if "adjust" in cleaned or "color grade" in cleaned:
         return MobileRouteResult(handled=True, reply="Opening Adjust color controls in CapCut.", plan=plan_ui_navigation("tap", "Adjust"), execute_now=True)
+    if any(k in cleaned for k in ("music lagao", "add audio")) or cleaned in ("audio", "music"):
+        return MobileRouteResult(handled=True, reply="Opening Audio tools in CapCut.", plan=plan_ui_navigation("tap", "Audio"), execute_now=True)
 
     # 8. Open app on phone
-    m_open = re.match(r"^(?:open|launch|start)\s+(.+)$", cleaned, flags=re.I)
+    m_open = re.match(r"^(?:open|launch|start|switch\s+to)\s+(.+)$", cleaned, flags=re.I)
     if not m_open:
-        m_open = re.match(r"^(.+?)\s+(?:kholo|khol\s*do|kholdo|chalao|open\s*karo|open\s*krdo)$", cleaned, flags=re.I)
+        m_open = re.match(r"^(.+?)\s+(?:kholo|khol\s*do|khol\s*de|kholdo|khol|chalao|chalu\s*karo|chalu\s*krdo|chala\s*do|open\s*karo|open\s*krdo|open\s*kar\s*do|open\s*kr\s*do|open|lagao)$", cleaned, flags=re.I)
     if m_open:
         candidate = m_open.group(1).strip()
         label, pkg = resolve_app_package(candidate)

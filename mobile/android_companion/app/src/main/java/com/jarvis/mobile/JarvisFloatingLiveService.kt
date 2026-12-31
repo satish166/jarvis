@@ -59,16 +59,23 @@ class JarvisFloatingLiveService : Service() {
         const val CHANNEL_ID = "jarvis_live_bubble_channel"
         const val NOTIF_ID = 4042
         const val ACTION_STOP = "com.jarvis.mobile.LIVE_BUBBLE_STOP"
+        const val ACTION_START_LIVE = "com.jarvis.mobile.LIVE_BUBBLE_START_LIVE"
+        const val EXTRA_AUTO_LISTEN = "auto_listen"
 
         @Volatile
         var isRunning: Boolean = false
             private set
 
-        fun start(context: Context): Boolean {
+        fun start(context: Context, autoListen: Boolean = true): Boolean {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
                 return false
             }
-            val intent = Intent(context.applicationContext, JarvisFloatingLiveService::class.java)
+            val intent = Intent(context.applicationContext, JarvisFloatingLiveService::class.java).apply {
+                if (autoListen) {
+                    action = ACTION_START_LIVE
+                    putExtra(EXTRA_AUTO_LISTEN, true)
+                }
+            }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.applicationContext.startForegroundService(intent)
@@ -127,6 +134,7 @@ class JarvisFloatingLiveService : Service() {
         }
 
         isRunning = true
+        JarvisWakeService.setUiMicBusy(true)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         initTextToSpeech()
         buildFloatingViews()
@@ -136,6 +144,19 @@ class JarvisFloatingLiveService : Service() {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
+        }
+        val autoListen = intent?.action == ACTION_START_LIVE || (intent?.getBooleanExtra(EXTRA_AUTO_LISTEN, false) == true)
+        if (autoListen) {
+            JarvisWakeService.setUiMicBusy(true)
+            mainHandler.postDelayed({
+                if (isRunning) {
+                    setCardOpen(true)
+                    if (!continuousMode && !isListening) {
+                        continuousMode = true
+                        startSingleListen()
+                    }
+                }
+            }, 220L)
         }
         return START_STICKY
     }
@@ -326,11 +347,11 @@ class JarvisFloatingLiveService : Service() {
         }
         talkBtn = tBtn
 
-        val screenBtn = makePillButton("Screen", "#14223B", "#67E8F9", weight = 0.8f) {
+        val screenBtn = makePillButton("Scan UI", "#14223B", "#67E8F9", weight = 0.85f) {
             inspectScreen()
         }
 
-        val exitBtn = makePillButton("Hide", "#2A121C", "#FDA4AF", weight = 0.7f) {
+        val exitBtn = makePillButton("Close", "#2A121C", "#FDA4AF", weight = 0.7f) {
             stopSelf()
         }
 
@@ -469,17 +490,29 @@ class JarvisFloatingLiveService : Service() {
     private fun speak(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) {
-            if (continuousMode) startSingleListen() else setOrbUiState("IDLE")
+            if (continuousMode) scheduleNextListen(220L) else setOrbUiState("IDLE")
             return
         }
         setOrbUiState("SPEAKING", clean)
         if (!ttsReady) {
-            if (continuousMode) mainHandler.postDelayed({ startSingleListen() }, 700L) else setOrbUiState("IDLE")
+            if (continuousMode) scheduleNextListen(600L) else setOrbUiState("IDLE")
             return
         }
         JarvisWakeService.setUiMicBusy(true)
-        val p = Bundle().apply { putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "jarvis-live-${UUID.randomUUID()}") }
-        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, p, p.getString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID))
+        val uttId = "jarvis-live-${UUID.randomUUID()}"
+        val p = Bundle().apply { putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, uttId) }
+        val res = tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, p, uttId)
+        if (res != TextToSpeech.SUCCESS) {
+            if (continuousMode) scheduleNextListen(500L) else setOrbUiState("IDLE")
+        }
+    }
+
+    private fun scheduleNextListen(delayMs: Long = 280L) {
+        mainHandler.postDelayed({
+            if (isRunning && continuousMode && !isListening) {
+                startSingleListen()
+            }
+        }, delayMs)
     }
 
     private fun toggleLiveTalk() {
@@ -491,9 +524,12 @@ class JarvisFloatingLiveService : Service() {
         if (continuousMode || isListening) {
             continuousMode = false
             isListening = false
-            runCatching { recognizer?.cancel() }
-            JarvisWakeService.setUiMicBusy(false)
-            setOrbUiState("IDLE", "Live Mic paused.")
+            runCatching {
+                recognizer?.cancel()
+                recognizer?.destroy()
+            }
+            recognizer = null
+            setOrbUiState("IDLE", "Live Mic paused. Tap Talk to resume.")
         } else {
             continuousMode = true
             startSingleListen()
@@ -503,17 +539,18 @@ class JarvisFloatingLiveService : Service() {
     private fun startSingleListen() {
         if (!isRunning || isListening) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            setOrbUiState("IDLE", "Android Speech Recognition service unavailable on this device.")
+            setOrbUiState("IDLE", "Android Speech Recognition unavailable on this device.")
             continuousMode = false
             return
         }
         isListening = true
         JarvisWakeService.setUiMicBusy(true)
-        setOrbUiState("LISTENING", "Listening over active app...")
+        setOrbUiState("LISTENING", "Live • Speak command (e.g. 'WhatsApp kholo', 'Scroll', 'Split')…")
 
-        mainHandler.post {
+        mainHandler.postDelayed({
+            if (!isRunning || !isListening) return@postDelayed
             runCatching {
-                recognizer?.destroy()
+                runCatching { recognizer?.destroy() }
                 recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                     setRecognitionListener(object : RecognitionListener {
                         override fun onReadyForSpeech(params: Bundle?) {}
@@ -523,11 +560,18 @@ class JarvisFloatingLiveService : Service() {
                         override fun onEndOfSpeech() {}
                         override fun onError(error: Int) {
                             isListening = false
-                            if (continuousMode && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
-                                mainHandler.postDelayed({ startSingleListen() }, 350L)
+                            runCatching { recognizer?.destroy() }
+                            recognizer = null
+                            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                                continuousMode = false
+                                setOrbUiState("IDLE", "Grant Microphone permission in Android settings.")
+                                return
+                            }
+                            if (continuousMode && isRunning) {
+                                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 950L else 340L
+                                scheduleNextListen(backoff)
                             } else {
-                                JarvisWakeService.setUiMicBusy(false)
-                                setOrbUiState("IDLE", "Mic paused (code $error). Tap Talk to resume.")
+                                setOrbUiState("IDLE", "Tap Talk to listen.")
                             }
                         }
 
@@ -535,10 +579,11 @@ class JarvisFloatingLiveService : Service() {
                             isListening = false
                             val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                             if (spoken.isEmpty()) {
-                                if (continuousMode) startSingleListen() else setOrbUiState("IDLE")
+                                if (continuousMode) scheduleNextListen(260L) else setOrbUiState("IDLE")
                                 return
                             }
-                            if (spoken.lowercase(Locale.ROOT) in listOf("stop listening", "band karo", "bas karo", "sleep jarvis")) {
+                            val lower = spoken.lowercase(Locale.ROOT)
+                            if (lower in listOf("stop listening", "band karo", "bas karo", "sleep jarvis", "live band karo", "stop live")) {
                                 continuousMode = false
                                 speak("Standing by, Sir.")
                                 return
@@ -560,14 +605,19 @@ class JarvisFloatingLiveService : Service() {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
                 }
                 recognizer?.startListening(ri)
             }.onFailure {
                 isListening = false
-                JarvisWakeService.setUiMicBusy(false)
-                setOrbUiState("IDLE", "SpeechRecognizer error: ${it.message}")
+                if (continuousMode && isRunning) {
+                    scheduleNextListen(900L)
+                } else {
+                    setOrbUiState("IDLE", "SpeechRecognizer error: ${it.message}")
+                }
             }
-        }
+        }, 160L)
     }
 
     private fun inspectScreen() {

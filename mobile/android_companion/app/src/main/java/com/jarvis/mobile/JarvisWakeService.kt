@@ -70,10 +70,10 @@ class JarvisWakeService : Service() {
             isUiMicActive = busy
             activeInstance?.let { svc ->
                 svc.mainHandler.post {
-                    if (busy) {
+                    if (busy || JarvisFloatingLiveService.isRunning) {
                         svc.cancelRecognizer()
                     } else if (isRunning) {
-                        svc.scheduleRestart(450L)
+                        svc.scheduleRestart(550L)
                     }
                 }
             }
@@ -193,17 +193,20 @@ class JarvisWakeService : Service() {
         recognizer = null
     }
 
+    private fun isMicClaimedElsewhere(): Boolean =
+        isUiMicActive || JarvisFloatingLiveService.isRunning
+
     private fun scheduleRestart(delayMs: Long) {
         mainHandler.removeCallbacksAndMessages(null)
         mainHandler.postDelayed({
-            if (isRunning && !isUiMicActive && !isListeningCycle) {
+            if (isRunning && !isMicClaimedElsewhere() && !isListeningCycle) {
                 startWakeListeningCycle()
             }
         }, delayMs)
     }
 
     private fun startWakeListeningCycle() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
+        if (isMicClaimedElsewhere() || !SpeechRecognizer.isRecognitionAvailable(this)) return
         cancelRecognizer()
         isListeningCycle = true
 
@@ -220,8 +223,8 @@ class JarvisWakeService : Service() {
 
             override fun onError(error: Int) {
                 isListeningCycle = false
-                if (isRunning && !isUiMicActive) {
-                    val wait = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1100L else 550L
+                if (isRunning && !isMicClaimedElsewhere()) {
+                    val wait = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1200L else 600L
                     scheduleRestart(wait)
                 }
             }
@@ -235,8 +238,8 @@ class JarvisWakeService : Service() {
                 isListeningCycle = false
                 val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val handled = list != null && checkWakeMatches(list, fromFinal = true)
-                if (!handled && isRunning && !isUiMicActive) {
-                    scheduleRestart(300L)
+                if (!handled && isRunning && !isMicClaimedElsewhere()) {
+                    scheduleRestart(350L)
                 }
             }
 

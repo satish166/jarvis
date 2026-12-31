@@ -55,16 +55,22 @@ class JarvisAccessibilityService : AccessibilityService() {
     private fun collectNodes(node: AccessibilityNodeInfo?, out: JSONArray) {
         if (node == null || out.length() >= 80) return
         val txt = node.text?.toString()?.trim() ?: ""
+        val hint = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            node.hintText?.toString()?.trim() ?: ""
+        } else ""
         val desc = node.contentDescription?.toString()?.trim() ?: ""
         val rid = node.viewIdResourceName ?: ""
         val cls = node.className?.toString() ?: ""
         val editable = node.isEditable || cls.contains("EditText")
-        if (txt.isNotEmpty() || desc.isNotEmpty() || node.isClickable || editable || node.isScrollable) {
+        val labelTxt = txt.ifEmpty { desc.ifEmpty { hint } }
+        if (labelTxt.isNotEmpty() || node.isClickable || editable || node.isScrollable) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
             val obj = JSONObject()
             obj.put("text", txt)
+            obj.put("hint", hint)
             obj.put("content_desc", desc)
+            obj.put("label", labelTxt)
             obj.put("resource_id", rid)
             obj.put("clickable", node.isClickable)
             obj.put("editable", editable)
@@ -88,14 +94,18 @@ class JarvisAccessibilityService : AccessibilityService() {
         val q = query.trim().lowercase()
         val txt = node.text?.toString()?.trim()?.lowercase() ?: ""
         val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
+        val hint = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            node.hintText?.toString()?.trim()?.lowercase() ?: ""
+        } else ""
         val rid = node.viewIdResourceName?.trim()?.lowercase() ?: ""
 
         val matched = if (partial) {
             (txt.isNotEmpty() && txt.contains(q)) ||
                 (desc.isNotEmpty() && desc.contains(q)) ||
+                (hint.isNotEmpty() && hint.contains(q)) ||
                 (rid.isNotEmpty() && rid.contains(q))
         } else {
-            txt == q || desc == q || rid == q
+            txt == q || desc == q || hint == q || rid == q
         }
         if (matched) {
             out.add(node)
@@ -124,14 +134,28 @@ class JarvisAccessibilityService : AccessibilityService() {
         return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
-    private fun swipeVertical(scrollDown: Boolean): Boolean {
+    private fun findFirstEditableNode(node: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
+        if (node == null) return
+        val cls = node.className?.toString() ?: ""
+        if (node.isEditable || cls.contains("EditText")) {
+            out.add(node)
+        }
+        for (i in 0 until node.childCount) {
+            findFirstEditableNode(node.getChild(i), out)
+        }
+    }
+
+    private fun swipeDirection(direction: String): Boolean {
         val dm = resources.displayMetrics
-        val x = dm.widthPixels * 0.5f
-        val startY = dm.heightPixels * (if (scrollDown) 0.78f else 0.25f)
-        val endY = dm.heightPixels * (if (scrollDown) 0.25f else 0.78f)
+        val (startX, startY, endX, endY) = when (direction) {
+            "up" -> arrayOf(dm.widthPixels * 0.5f, dm.heightPixels * 0.25f, dm.widthPixels * 0.5f, dm.heightPixels * 0.78f)
+            "left" -> arrayOf(dm.widthPixels * 0.80f, dm.heightPixels * 0.55f, dm.widthPixels * 0.20f, dm.heightPixels * 0.55f)
+            "right" -> arrayOf(dm.widthPixels * 0.20f, dm.heightPixels * 0.55f, dm.widthPixels * 0.80f, dm.heightPixels * 0.55f)
+            else -> arrayOf(dm.widthPixels * 0.5f, dm.heightPixels * 0.78f, dm.widthPixels * 0.5f, dm.heightPixels * 0.25f)
+        }
         val path = Path().apply {
-            moveTo(x, startY)
-            lineTo(x, endY)
+            moveTo(startX, startY)
+            lineTo(endX, endY)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 280L)
         return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
@@ -210,9 +234,9 @@ class JarvisAccessibilityService : AccessibilityService() {
                     logs.add("Nav ${params.optString("name")}")
                 }
                 "scroll" -> {
-                    val down = params.optString("direction", "down") == "down"
-                    swipeVertical(down)
-                    logs.add("Scroll ${if (down) "down" else "up"}")
+                    val dir = params.optString("direction", "down").lowercase()
+                    swipeDirection(dir)
+                    logs.add("Scroll $dir")
                 }
                 "read_screen" -> {
                     lastNodes = dumpInteractiveNodes()
@@ -245,6 +269,12 @@ class JarvisAccessibilityService : AccessibilityService() {
                             }
                             break
                         }
+                    }
+
+                    if (targetNode == null && op == "find_input" && params.optBoolean("fallback_any_editable", false)) {
+                        val edits = mutableListOf<AccessibilityNodeInfo>()
+                        findFirstEditableNode(root, edits)
+                        targetNode = edits.firstOrNull { it.isFocused } ?: edits.lastOrNull()
                     }
 
                     if (targetNode == null) {

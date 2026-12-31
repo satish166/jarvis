@@ -13,7 +13,7 @@
   <div class="aurora-bg"></div>
 
   <div id="app" class="app-shell">
-    <!-- Ultra-clean compact header engineered down to 320px -->
+    <!-- Sleek compact header engineered cleanly down to 320px -->
     <header class="glass-header">
       <div class="brand">
         <div class="status-dot" id="hdr-dot"></div>
@@ -23,7 +23,7 @@
         </div>
       </div>
       <div class="header-actions">
-        <button id="bubble-btn" class="btn-chip" type="button" title="Floating Live Bubble Over Apps">
+        <button id="bubble-btn" class="btn-chip" type="button" title="Floating Live Bubble Over All Apps">
           <span class="chip-ico">◉</span><span class="chip-lbl">LIVE</span>
         </button>
         <button id="combat-btn" class="btn-chip btn-icon-only" type="button" title="Combat Core Toggle">⚡</button>
@@ -45,7 +45,7 @@
 
     <!-- MAIN CONTENT -->
     <main class="main-stage">
-      <!-- TAB 1: VOICE & CHAT CORE -->
+      <!-- TAB 1: VOICE & CONTINUOUS LIVE CORE -->
       <section id="tab-core" class="tab-view active">
         <div class="core-stage">
           <div class="core-wrap">
@@ -57,24 +57,30 @@
           <canvas id="wave-canvas" width="320" height="26"></canvas>
         </div>
 
-        <div class="quick-strip" aria-label="Quick Commands">
-          <button class="q-chip" data-cmd="WhatsApp par Rahul ko Hi bhej do" type="button">WhatsApp Msg</button>
+        <div class="quick-strip" aria-label="Live Quick Commands">
+          <button class="q-chip" data-cmd="WhatsApp kholo" type="button">Open WhatsApp</button>
           <button class="q-chip" data-cmd="CapCut kholo" type="button">Open CapCut</button>
+          <button class="q-chip" data-cmd="Scroll down" type="button">Scroll ↓</button>
           <button class="q-chip" data-cmd="Read screen" type="button">Scan Screen</button>
-          <button class="q-chip" data-cmd="Instagram par latest post pe Nice! comment karo" type="button">Insta Comment</button>
-          <button class="q-chip" data-cmd="LinkedIn par profile update headline AI Engineer karo" type="button">LinkedIn</button>
+          <button class="q-chip" data-cmd="Send karo" type="button">Send</button>
+          <button class="q-chip" data-cmd="Back" type="button">Back</button>
         </div>
 
+        <div id="screen-nodes" class="nodes-strip hidden"></div>
         <div id="confirm-tray" class="confirm-tray hidden"></div>
 
         <div id="chat-feed" class="chat-feed"></div>
 
         <form id="cmd-form" class="cmd-bar">
-          <button id="mic-btn" class="mic-btn" type="button" title="Speak Command">🎙</button>
-          <input id="cmd-input" type="text" autocomplete="off" placeholder="Speak or type command…" />
+          <button id="mic-btn" class="mic-btn" type="button" title="Single Voice Turn">🎙</button>
+          <input id="cmd-input" type="text" autocomplete="off" placeholder="Speak or ask JARVIS…" />
+          <button id="live-dock-btn" class="live-dock-btn" type="button" title="Gemini-Style Continuous Live Voice Over Apps">
+            <span class="live-bars"><i></i><i></i><i></i><i></i></span>
+            <span class="live-txt">LIVE</span>
+          </button>
           <button class="send-btn" type="submit" aria-label="Send">➤</button>
         </form>
-        <div class="voice-hint" id="voice-status">Hands-free ON • Natural JARVIS RP Voice</div>
+        <div class="voice-hint" id="voice-status">Tap LIVE for continuous voice over WhatsApp, CapCut &amp; all apps</div>
       </section>
 
       <!-- TAB 2: AI VIDEO STUDIO & CAPCUT COPILOT -->
@@ -127,45 +133,24 @@
             <div class="card-head-row">
               <div>
                 <div class="card-kicker">CAPCUT LIVE OVERLAY AGENT</div>
-                <h3 class="card-title">Control CapCut Hands-Free</h3>
+                <h3 class="card-title">Edit Inside CapCut By Voice</h3>
               </div>
               <span class="pill ok">LIVE ORB</span>
             </div>
-            <p class="muted tiny">CapCut has no external project API — enable Floating Live Bubble (◉ LIVE), open CapCut, then tap &amp; speak <i>"Split"</i>, <i>"Auto captions"</i>, or <i>"Export"</i>.</p>
+            <p class="muted tiny">Tap <b>Start Live Orb</b>, open CapCut, then keep speaking step-by-step: <i>"New project"</i>, <i>"Split"</i>, <i>"Scroll left"</i>, <i>"Auto captions"</i>, <i>"Filter lagao"</i>, <i>"Export"</i>.</p>
             <div class="capcut-btn-grid">
               <button class="btn-soft" id="cc-open-btn" type="button">Open CapCut</button>
-              <button class="btn-soft" id="cc-bubble-btn" type="button">Start Live Orb</button>
+              <button class="btn-soft accent" id="cc-bubble-btn" type="button">Start Live Orb</button>
               <button class="btn-soft" data-cmd="CapCut split" type="button">Tap Split</button>
               <button class="btn-soft" data-cmd="CapCut auto captions" type="button">Auto Captions</button>
+              <button class="btn-soft" data-cmd="CapCut filter" type="button">Filters</button>
               <button class="btn-soft" data-cmd="CapCut export" type="button">Tap Export</button>
-              <button class="btn-soft" data-cmd="Read screen" type="button">Scan Screen</button>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- TAB 3: PHONE APPS & ACCESSIBILITY CONTROL -->
-      <section id="tab-apps" class="tab-view">
-        <div class="glass-card panel-card">
-          <div class="card-head-row">
-            <div class="card-kicker">QUICK NAVIGATION</div>
-            <span class="pill" id="apps-acc-pill">ACC CHECK</span>
-          </div>
-          <div class="nav-controls">
-            <button data-nav="scroll up" class="btn-soft" type="button">↑ Scroll</button>
-            <button data-nav="scroll down" class="btn-soft" type="button">↓ Scroll</button>
-            <button data-nav="back" class="btn-soft" type="button">◁ Back</button>
-            <button data-nav="home" class="btn-soft" type="button">⌂ Home</button>
-            <button id="refresh-screen-btn" class="btn-soft accent" type="button">👁 Read UI</button>
-          </div>
-          <div id="screen-nodes" class="nodes-list"></div>
-        </div>
-
-        <div class="apps-section-hdr">INSTALLED APPS LAUNCHER</div>
-        <div class="apps-grid" id="apps-grid"></div>
-      </section>
-
-      <!-- TAB 4: UNIFIED SETTINGS & DEVICE BRIDGE -->
+      <!-- TAB 3: UNIFIED SETTINGS & DEVICE BRIDGE -->
       <section id="tab-settings" class="tab-view">
         <div class="settings-wrap">
           <div class="glass-card setting-card">
@@ -180,7 +165,7 @@
             <div class="setting-row">
               <div>
                 <div class="s-name">Hands-Free Follow-Up</div>
-                <div class="s-desc">Auto-listen after confirmation prompts</div>
+                <div class="s-desc">Auto-listen continuously after replies</div>
               </div>
               <button id="set-hf-btn" class="toggle-pill on" type="button">AUTO</button>
             </div>
@@ -212,7 +197,7 @@
             <div class="setting-row">
               <div>
                 <div class="s-name">Floating Live Bubble Orb</div>
-                <div class="s-desc">Draggable Gemini-style bubble over all apps</div>
+                <div class="s-desc">Stays open over WhatsApp, CapCut &amp; all apps</div>
               </div>
               <button id="set-bubble-btn" class="toggle-pill" type="button">OFF</button>
             </div>
@@ -226,14 +211,14 @@
             <div class="setting-row">
               <div>
                 <div class="s-name">Accessibility UI Agent</div>
-                <div class="s-desc" id="set-acc-status">Required to tap/type in WhatsApp, CapCut, IG</div>
+                <div class="s-desc" id="set-acc-status">Required to tap, scroll &amp; type inside apps</div>
               </div>
               <button id="set-acc-btn" class="btn-soft" type="button">Open</button>
             </div>
             <div class="setting-row">
               <div>
                 <div class="s-name">Display Over Other Apps</div>
-                <div class="s-desc" id="set-ovl-status">Required for Wake Unlock &amp; Live Bubble</div>
+                <div class="s-desc" id="set-ovl-status">Required for Floating Live Orb &amp; Wake Unlock</div>
               </div>
               <button id="set-ovl-btn" class="btn-soft" type="button">Grant</button>
             </div>
@@ -282,16 +267,13 @@
       </section>
     </main>
 
-    <!-- Bottom 4-Tab Dock -->
+    <!-- Bottom 3-Tab Dock (Clean CORE | STUDIO | SETTINGS) -->
     <nav class="bottom-nav">
       <button class="nav-tab active" data-tab="core" type="button">
         <span class="nav-ico">◎</span><span>CORE</span>
       </button>
       <button class="nav-tab" data-tab="studio" type="button">
         <span class="nav-ico">✂</span><span>STUDIO</span>
-      </button>
-      <button class="nav-tab" data-tab="apps" type="button">
-        <span class="nav-ico">⊞</span><span>APPS</span>
       </button>
       <button class="nav-tab" data-tab="settings" type="button">
         <span class="nav-ico">⚙</span><span>SETTINGS</span>

@@ -522,3 +522,40 @@ def test_capcut_routing_and_video_studio_end_to_end(tmp_path: Path):
             assert b"ftyp" in mp4_bytes[:32]
     finally:
         server.stop()
+
+
+def test_hinglish_live_voice_continuity_app_open_typing_and_no_apps_tab():
+    # Hinglish + wake-prefixed open commands must work reliably
+    r_wa = parse_mobile_command("Hey Jarvis WhatsApp open kar do")
+    assert r_wa.handled and r_wa.plan is not None
+    assert r_wa.plan.action_type == "open_app" and r_wa.plan.package_name == "com.whatsapp"
+
+    r_cc = parse_mobile_command("Jarvis CapCut kholo")
+    assert r_cc.handled and r_cc.plan is not None
+    assert r_cc.plan.package_name == "com.lemon.lvoverseas"
+
+    # Step-by-step live typing, sending & timeline swipes over active app
+    r_type = parse_mobile_command("Kal milte hain type karo")
+    assert r_type.handled and r_type.plan is not None
+    assert r_type.plan.steps[0].op == "find_input"
+    assert r_type.plan.steps[0].params.get("fallback_any_editable") is True
+    assert r_type.plan.steps[0].params["text"] == "Kal milte hain"
+
+    r_type2 = parse_mobile_command("type Good morning everyone")
+    assert r_type2.handled and r_type2.plan is not None
+    assert r_type2.plan.steps[0].params["text"] == "Good morning everyone"
+
+    r_send = parse_mobile_command("Send karo")
+    assert r_send.handled and r_send.plan is not None
+    assert r_send.plan.steps[0].params["queries"] == ["Send"]
+
+    r_left = parse_mobile_command("Scroll left")
+    assert r_left.handled and r_left.plan is not None
+    assert r_left.plan.steps[0].params["direction"] == "left"
+
+    # Verify APPS tab removed & prominent Gemini-Live dock button added
+    html = (Path(__file__).resolve().parent.parent / "mobile" / "webapp" / "index.html").read_text(encoding="utf-8")
+    assert 'id="tab-apps"' not in html
+    assert 'data-tab="apps"' not in html
+    assert 'id="live-dock-btn"' in html
+    assert 'id="bubble-btn"' in html

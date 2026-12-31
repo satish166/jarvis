@@ -103,8 +103,19 @@ object JarvisBridgeClient {
         val actionId = msg.optString("action_id")
         val plan = msg.optJSONObject("plan") ?: return
         val acc = JarvisAccessibilityService.instance
+        val ctx = activeContext
 
-        val result = if (acc == null) {
+        val result = if (plan.optString("action_type") == "open_app" && ctx != null) {
+            val (ok, resMsg) = JarvisLocalEngine.launchAppDirect(
+                ctx,
+                plan.optString("package_name"),
+                plan.optString("app_name"),
+            )
+            JSONObject().apply {
+                put("ok", ok)
+                put("message", resMsg)
+            }
+        } else if (acc == null) {
             JSONObject().apply {
                 put("ok", false)
                 put("message", "Enable Settings -> Accessibility -> JARVIS Phone Agent first.")

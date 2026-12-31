@@ -52,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private var pageReady: Boolean = false
     private var pendingWakeCommand: String? = null
     private var pendingWakeOnly: Boolean = false
+    private var pendingLiveAfterOverlay: Boolean = false
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private lateinit var fileChooserLauncher: ActivityResultLauncher<Intent>
 
@@ -182,13 +183,27 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        JarvisWakeService.setUiMicBusy(true)
         JarvisBridgeClient.notifyStatusChanged(this)
+        if (pendingLiveAfterOverlay && (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this))) {
+            pendingLiveAfterOverlay = false
+            JarvisFloatingLiveService.start(this, autoListen = true)
+        }
         pushNativeStatusToWeb()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (!JarvisFloatingLiveService.isRunning && prefs.getBoolean("wake_enabled", true) && hasMicPermission()) {
+            JarvisWakeService.setUiMicBusy(false)
+        }
     }
 
     override fun onStop() {
         super.onStop()
-        JarvisWakeService.setUiMicBusy(false)
+        if (!JarvisFloatingLiveService.isRunning && prefs.getBoolean("wake_enabled", true) && hasMicPermission()) {
+            JarvisWakeService.setUiMicBusy(false)
+        }
     }
 
     override fun onDestroy() {
@@ -410,8 +425,13 @@ class MainActivity : AppCompatActivity() {
         fun setFloatingBubbleEnabled(enable: Boolean): Boolean {
             val ovlOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this@MainActivity)
             if (enable && !ovlOk) {
+                pendingLiveAfterOverlay = true
                 mainHandler.post {
-                    Toast.makeText(this@MainActivity, "Enable 'Display over other apps' for Live Bubble", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Allow 'Display over other apps' -> JARVIS Live Orb will float & listen over any app!",
+                        Toast.LENGTH_LONG
+                    ).show()
                     openOverlayPermission()
                 }
                 return false
@@ -421,11 +441,22 @@ class MainActivity : AppCompatActivity() {
                     if (!hasMicPermission()) {
                         ensureRuntimePermissions()
                     }
-                    JarvisFloatingLiveService.start(this@MainActivity)
+                    JarvisFloatingLiveService.start(this@MainActivity, autoListen = true)
                 } else {
                     JarvisFloatingLiveService.stop(this@MainActivity)
                 }
                 mainHandler.postDelayed({ pushNativeStatusToWeb() }, 250L)
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun ensureLiveOverlayHandoff(): Boolean {
+            val ovlOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this@MainActivity)
+            if (!ovlOk) return false
+            mainHandler.post {
+                JarvisFloatingLiveService.start(this@MainActivity, autoListen = true)
+                mainHandler.postDelayed({ pushNativeStatusToWeb() }, 200L)
             }
             return true
         }
@@ -449,42 +480,60 @@ class MainActivity : AppCompatActivity() {
             mainHandler.post {
                 if (!hasMicPermission()) {
                     ensureRuntimePermissions()
-                    webView.evaluateJavascript("window.__jarvisVoiceError();", null)
+                    webView.evaluateJavascript("window.__jarvisVoiceError(9);", null)
                     return@post
                 }
+                runCatching { tts?.stop() }
                 JarvisWakeService.setUiMicBusy(true)
-                runCatching { uiRecognizer?.destroy() }
-                val rec = SpeechRecognizer.createSpeechRecognizer(this@MainActivity)
-                uiRecognizer = rec
-                rec.setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {}
-                    override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(rmsdB: Float) {}
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() {}
-                    override fun onError(error: Int) {
-                        JarvisWakeService.setUiMicBusy(false)
-                        webView.evaluateJavascript("window.__jarvisVoiceError();", null)
-                    }
-
-                    override fun onResults(results: Bundle?) {
-                        JarvisWakeService.setUiMicBusy(false)
-                        val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
-                        webView.evaluateJavascript("window.__jarvisVoiceResult(${JSONObject.quote(spoken)});", null)
-                    }
-
-                    override fun onPartialResults(partialResults: Bundle?) {}
-                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                })
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang.ifBlank { "en-IN" })
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                runCatching {
+                    uiRecognizer?.cancel()
+                    uiRecognizer?.destroy()
                 }
-                runCatching { rec.startListening(intent) }.onFailure {
-                    JarvisWakeService.setUiMicBusy(false)
-                    webView.evaluateJavascript("window.__jarvisVoiceError();", null)
-                }
+                uiRecognizer = null
+
+                mainHandler.postDelayed({
+                    if (!SpeechRecognizer.isRecognitionAvailable(this@MainActivity)) {
+                        webView.evaluateJavascript("window.__jarvisVoiceError(0);", null)
+                        return@postDelayed
+                    }
+                    val rec = SpeechRecognizer.createSpeechRecognizer(this@MainActivity)
+                    uiRecognizer = rec
+                    rec.setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {}
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+                        override fun onEndOfSpeech() {}
+                        override fun onError(error: Int) {
+                            webView.evaluateJavascript("window.__jarvisVoiceError($error);", null)
+                        }
+
+                        override fun onResults(results: Bundle?) {
+                            val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                            webView.evaluateJavascript("window.__jarvisVoiceResult(${JSONObject.quote(spoken)});", null)
+                        }
+
+                        override fun onPartialResults(partialResults: Bundle?) {
+                            val part = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                            if (!part.isNullOrBlank()) {
+                                webView.evaluateJavascript("window.__jarvisVoicePartial(${JSONObject.quote(part)});", null)
+                            }
+                        }
+
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                    })
+                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang.ifBlank { "en-IN" })
+                        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                    }
+                    runCatching { rec.startListening(intent) }.onFailure {
+                        webView.evaluateJavascript("window.__jarvisVoiceError(8);", null)
+                    }
+                }, 160L)
             }
         }
 

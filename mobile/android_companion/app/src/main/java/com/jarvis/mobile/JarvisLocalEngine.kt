@@ -58,7 +58,40 @@ object JarvisLocalEngine {
         "capcut editor" to Pair("CapCut", "com.lemon.lvoverseas"),
         "calculator" to Pair("Calculator", "com.google.android.calculator"),
         "clock" to Pair("Clock", "com.google.android.deskclock"),
+        "vn" to Pair("VN", "com.frontrow.vlog"),
+        "inshot" to Pair("InShot", "com.camerasideas.instashot"),
+        "paytm" to Pair("Paytm", "net.one97.paytm"),
+        "phonepe" to Pair("PhonePe", "com.phonepe.app"),
+        "gpay" to Pair("GPay", "com.google.android.apps.nbu.paisa.user"),
     )
+
+    internal fun launchAppDirect(context: Context, pkg: String, appLabel: String): Pair<Boolean, String> {
+        val pm = context.packageManager
+        var launchIntent = if (pkg.contains('.')) pm.getLaunchIntentForPackage(pkg) else null
+        if (launchIntent == null) {
+            val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val q = appLabel.ifBlank { pkg }.lowercase(Locale.ROOT)
+            val resolved = pm.queryIntentActivities(mainIntent, 0).firstOrNull { ri ->
+                val lbl = ri.loadLabel(pm)?.toString()?.lowercase(Locale.ROOT) ?: ""
+                val p = ri.activityInfo?.packageName?.lowercase(Locale.ROOT) ?: ""
+                lbl == q || lbl.contains(q) || p.contains(q)
+            }
+            val foundPkg = resolved?.activityInfo?.packageName
+            if (!foundPkg.isNullOrBlank()) {
+                launchIntent = pm.getLaunchIntentForPackage(foundPkg)
+            }
+        }
+        if (launchIntent == null) {
+            return Pair(false, "App '${appLabel.ifBlank { pkg }}' not found on this phone.")
+        }
+        return runCatching {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            context.startActivity(launchIntent)
+            Pair(true, "Opened ${appLabel.ifBlank { pkg }}")
+        }.getOrElse {
+            Pair(false, "Unable to open ${appLabel.ifBlank { pkg }}: ${it.message}")
+        }
+    }
 
     private fun resolvePackageOnDevice(context: Context, query: String): Pair<String, String> {
         val clean = query.lowercase(Locale.ROOT)
@@ -172,10 +205,11 @@ object JarvisLocalEngine {
 
     private fun parseLocalRoute(context: Context, rawText: String): JSONObject? {
         val orig = rawText.replace(Regex("\\s+"), " ").trim()
-        val cleanedOrig = orig.replace(
-            Regex("\\b(?:please|plz|kindly|zara|jara|bhai|sir|yaar|mere\\s+phone\\s+me(?:in)?|phone\\s+me(?:in)?|mobile\\s+me(?:in)?)\\b", RegexOption.IGNORE_CASE),
-            " ",
-        ).replace(Regex("\\s+"), " ").trim()
+        val cleanedOrig = orig
+            .replace(Regex("^(?:hey|ok|hi|hello|suno)?\\s*jarvis[,:\\s-]*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\b(?:please|plz|kindly|zara|jara|bhai|sir|yaar|ab|now|mere\\s+phone\\s+me(?:in)?|phone\\s+me(?:in)?|mobile\\s+me(?:in)?)\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
         val cleaned = cleanedOrig.lowercase(Locale.ROOT)
 
         // 1. WhatsApp message
@@ -325,57 +359,119 @@ object JarvisLocalEngine {
             }
         }
 
-        // 6. Immediate screen navigation & launch any app on THIS phone
-        if (cleaned.contains("scroll down") || cleaned.contains("neeche scroll") || cleaned.contains("niche scroll")) {
+        // 6. Immediate live screen navigation, typing, tapping & launch ANY app on THIS phone
+        if (cleaned.contains("scroll down") || cleaned.contains("neeche scroll") || cleaned.contains("niche scroll") || cleaned.contains("neeche karo") || cleaned.contains("niche karo") || cleaned.contains("swipe up")) {
             val p = makePlan("scroll_down", "Android UI", "", "Scroll Down", "Scroll down", "", "", false, listOf(step("scroll", mapOf("direction" to "down"))))
             return JSONObject().apply { put("reply", "Scrolling down."); put("plan", p); put("execute_now", true) }
         }
-        if (cleaned.contains("scroll up") || cleaned.contains("upar scroll")) {
+        if (cleaned.contains("scroll up") || cleaned.contains("upar scroll") || cleaned.contains("upar karo") || cleaned.contains("oopar scroll") || cleaned.contains("swipe down")) {
             val p = makePlan("scroll_up", "Android UI", "", "Scroll Up", "Scroll up", "", "", false, listOf(step("scroll", mapOf("direction" to "up"))))
             return JSONObject().apply { put("reply", "Scrolling up."); put("plan", p); put("execute_now", true) }
         }
-        if (cleaned in listOf("back", "go back", "piche jao", "peeche jao", "back karo")) {
+        if (cleaned.contains("scroll left") || cleaned.contains("swipe left") || cleaned.contains("left swipe") || cleaned.contains("left karo") || cleaned.contains("aage scroll")) {
+            val p = makePlan("scroll_left", "Android UI", "", "Swipe Left", "Scroll left", "", "", false, listOf(step("scroll", mapOf("direction" to "left"))))
+            return JSONObject().apply { put("reply", "Swiping left."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("scroll right") || cleaned.contains("swipe right") || cleaned.contains("right swipe") || cleaned.contains("right karo") || cleaned.contains("peeche scroll")) {
+            val p = makePlan("scroll_right", "Android UI", "", "Swipe Right", "Scroll right", "", "", false, listOf(step("scroll", mapOf("direction" to "right"))))
+            return JSONObject().apply { put("reply", "Swiping right."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned in listOf("back", "go back", "piche jao", "peeche jao", "back karo", "back krdo", "wapas jao")) {
             val p = makePlan("back", "Android UI", "", "Back", "Navigate Back", "", "", false, listOf(step("global_action", mapOf("name" to "back"))))
             return JSONObject().apply { put("reply", "Going back."); put("plan", p); put("execute_now", true) }
         }
-        if (cleaned in listOf("home", "go home", "home screen", "home pe jao")) {
+        if (cleaned in listOf("home", "go home", "home screen", "home pe jao", "home jao")) {
             val p = makePlan("home", "Android UI", "", "Home", "Go Home", "", "", false, listOf(step("global_action", mapOf("name" to "home"))))
             return JSONObject().apply { put("reply", "Going to Home screen."); put("plan", p); put("execute_now", true) }
         }
-        if (cleaned.contains("read screen") || cleaned.contains("screen padho")) {
+        if (cleaned.contains("read screen") || cleaned.contains("screen padho") || cleaned.contains("scan screen")) {
             val p = makePlan("read_screen", "Android UI", "", "Scan Screen", "Read visible elements", "", "", false, listOf(step("read_screen", emptyMap())))
             return JSONObject().apply { put("reply", "Scanning phone screen."); put("plan", p); put("execute_now", true) }
         }
-        val tapM = Regex("^(?:tap|click|press)\\s+(.+)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
-        if (tapM != null) {
-            val target = tapM.groupValues[1].trim()
-            val p = makePlan("tap", "Android UI", "", "Tap $target", "Tap '$target'", target, "", false, listOf(step("find_click", mapOf("queries" to listOf(target), "partial" to true))))
-            return JSONObject().apply { put("reply", "Tapping $target."); put("plan", p); put("execute_now", true) }
+        if (cleaned in listOf("send", "send karo", "send krdo", "send kar do", "send dabao", "msg send karo", "message send karo")) {
+            val p = makePlan("tap_send", "Android UI", "", "Send", "Tap Send", "Send", "", false, listOf(step("find_click", mapOf("queries" to listOf("Send", "com.whatsapp:id/send", "Post", "Done"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Tapping Send."); put("plan", p); put("execute_now", true) }
         }
 
-        // Live CapCut timeline/editor voice commands (great with Floating Live Bubble!)
-        if ((cleaned.contains("split") || cleaned.contains("cut clip")) && (cleaned.contains("capcut") || cleaned.contains("clip") || cleaned.contains("video"))) {
+        // Live type / likho command on whatever app screen is open (WhatsApp, Chrome, IG, Notes, etc.)
+        val typeM = Regex("^(?:type|write|likho|enter|msg\\s+type\\s*karo|message\\s+likho)\\s*(?:karo|krdo|kar\\s*do)?\\s*[:\\-]?\\s*(.+)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+            ?: Regex("^(.+?)\\s+(?:type\\s*karo|type\\s*krdo|type\\s*kar\\s*do|likh\\s*do|likho)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+        if (typeM != null) {
+            val txt = typeM.groupValues[1].trim(' ', '\'', '"')
+            if (txt.isNotEmpty()) {
+                val p = makePlan(
+                    "type_text", "Android UI", "", "Type Text", "Type '$txt'", txt, txt, false,
+                    listOf(step("find_input", mapOf("queries" to listOf("Message", "Type a message", "Add a comment", "Write a caption", "Search", "Search…"), "text" to txt, "fallback_any_editable" to true)))
+                )
+                return JSONObject().apply { put("reply", "Typed: $txt"); put("plan", p); put("execute_now", true) }
+            }
+        }
+
+        // Live search on active app
+        val searchM = Regex("^(?:search|dhundo)\\s+(?:karo\\s+)?(.+)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+            ?: Regex("^(.+?)\\s+(?:search\\s*karo|search\\s*krdo|search\\s*kar\\s*do)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+        if (searchM != null) {
+            val q = searchM.groupValues[1].trim(' ', '\'', '"')
+            if (q.isNotEmpty()) {
+                val p = makePlan(
+                    "search_ui", "Android UI", "", "Search $q", "Search '$q'", q, q, false,
+                    listOf(
+                        step("find_click_optional", mapOf("queries" to listOf("Search", "Search…", "com.whatsapp:id/menuitem_search"), "partial" to true)),
+                        step("wait_ms", mapOf("ms" to 350)),
+                        step("find_input", mapOf("queries" to listOf("Search", "Search…", "Ask Meta AI or Search"), "text" to q, "fallback_any_editable" to true)),
+                    )
+                )
+                return JSONObject().apply { put("reply", "Searching $q."); put("plan", p); put("execute_now", true) }
+            }
+        }
+
+        // Flexible Hinglish + English tap/click on open app
+        val tapM = Regex("^(?:tap|click|press|dabao|select)\\s+(?:on\\s+)?(.+)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+            ?: Regex("^(.+?)\\s+(?:par|pe|pr|ko)?\\s*(?:tap\\s*karo|click\\s*karo|click\\s*krdo|dabao|daba\\s*do|select\\s*karo)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+        if (tapM != null) {
+            val target = tapM.groupValues[1].trim(' ', '\'', '"')
+            if (target.isNotEmpty()) {
+                val p = makePlan("tap", "Android UI", "", "Tap $target", "Tap '$target'", target, "", false, listOf(step("find_click", mapOf("queries" to listOf(target), "partial" to true))))
+                return JSONObject().apply { put("reply", "Tapping $target."); put("plan", p); put("execute_now", true) }
+            }
+        }
+
+        // Live CapCut timeline/editor voice commands (work seamlessly over CapCut via Floating Live Bubble!)
+        if ((cleaned.contains("split") || cleaned.contains("cut clip")) && (cleaned.contains("capcut") || cleaned.contains("clip") || cleaned.contains("video") || cleaned == "split")) {
             val p = makePlan("capcut_split", "CapCut", "com.lemon.lvoverseas", "CapCut Split", "Tap Split in CapCut", "Split", "", false, listOf(step("find_click", mapOf("queries" to listOf("Split"), "partial" to true))))
             return JSONObject().apply { put("reply", "Tapping Split in CapCut."); put("plan", p); put("execute_now", true) }
         }
-        if ((cleaned.contains("caption") || cleaned.contains("subtitle")) && (cleaned.contains("capcut") || cleaned.contains("lagao") || cleaned.contains("add"))) {
-            val p = makePlan("capcut_captions", "CapCut", "com.lemon.lvoverseas", "CapCut Captions", "Tap Auto captions in CapCut", "Auto captions", "", false, listOf(step("find_click", mapOf("queries" to listOf("Auto captions", "Captions", "Text"), "partial" to true))))
-            return JSONObject().apply { put("reply", "Opening Auto Captions in CapCut."); put("plan", p); put("execute_now", true) }
+        if (cleaned.contains("caption") || cleaned.contains("subtitle")) {
+            val p = makePlan("capcut_captions", "CapCut", "com.lemon.lvoverseas", "CapCut Captions", "Tap Auto captions", "Auto captions", "", false, listOf(step("find_click", mapOf("queries" to listOf("Auto captions", "Captions", "Text"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Opening Auto Captions."); put("plan", p); put("execute_now", true) }
         }
-        if (cleaned.contains("capcut export") || cleaned.contains("export video") || cleaned.contains("video export")) {
-            val p = makePlan("capcut_export", "CapCut", "com.lemon.lvoverseas", "CapCut Export", "Tap Export in CapCut", "Export", "", false, listOf(step("find_click", mapOf("queries" to listOf("Export"), "partial" to true))))
-            return JSONObject().apply { put("reply", "Tapping Export in CapCut."); put("plan", p); put("execute_now", true) }
+        if (cleaned.contains("filter") && (cleaned.contains("capcut") || cleaned.contains("lagao") || cleaned == "filter" || cleaned == "filters")) {
+            val p = makePlan("capcut_filter", "CapCut", "com.lemon.lvoverseas", "CapCut Filters", "Tap Filters", "Filters", "", false, listOf(step("find_click", mapOf("queries" to listOf("Filters", "Filter"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Opening Filters."); put("plan", p); put("execute_now", true) }
         }
-        if (cleaned.contains("capcut new project") || cleaned.contains("new project capcut")) {
-            val p = makePlan("capcut_new_project", "CapCut", "com.lemon.lvoverseas", "CapCut New Project", "Tap New project in CapCut", "New project", "", false, listOf(step("find_click", mapOf("queries" to listOf("New project"), "partial" to true))))
+        if (cleaned.contains("adjust") || cleaned.contains("color grade")) {
+            val p = makePlan("capcut_adjust", "CapCut", "com.lemon.lvoverseas", "CapCut Adjust", "Tap Adjust", "Adjust", "", false, listOf(step("find_click", mapOf("queries" to listOf("Adjust"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Opening Adjust color tools."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("music lagao") || cleaned.contains("add audio") || cleaned == "audio" || cleaned == "music") {
+            val p = makePlan("capcut_audio", "CapCut", "com.lemon.lvoverseas", "CapCut Audio", "Tap Audio", "Audio", "", false, listOf(step("find_click", mapOf("queries" to listOf("Audio", "Sounds"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Opening Audio tools."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("export video") || cleaned.contains("video export") || cleaned.contains("capcut export") || cleaned == "export") {
+            val p = makePlan("capcut_export", "CapCut", "com.lemon.lvoverseas", "CapCut Export", "Tap Export", "Export", "", false, listOf(step("find_click", mapOf("queries" to listOf("Export"), "partial" to true))))
+            return JSONObject().apply { put("reply", "Tapping Export."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned.contains("new project")) {
+            val p = makePlan("capcut_new_project", "CapCut", "com.lemon.lvoverseas", "CapCut New Project", "Tap New project", "New project", "", false, listOf(step("find_click", mapOf("queries" to listOf("New project"), "partial" to true))))
             return JSONObject().apply { put("reply", "Starting New Project in CapCut."); put("plan", p); put("execute_now", true) }
         }
 
-        val openM = Regex("^(?:open|launch|start)\\s+(.+)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
-            ?: Regex("^(.+?)\\s+(?:kholo|khol\\s*do|kholdo|chalao|open\\s*karo|open\\s*krdo)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
-        if (openM != null) {
-            val q = openM.groupValues[1].trim()
-            val (label, pkg) = resolvePackageOnDevice(context, q)
+        val openM = Regex("^(?:open|launch|start|switch\\s+to)\\s+(.+)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+            ?: Regex("^(.+?)\\s+(?:kholo|khol\\s*do|khol\\s*de|kholdo|khol|chalao|chalu\\s*karo|chalu\\s*krdo|chala\\s*do|open\\s*karo|open\\s*krdo|open\\s*kar\\s*do|open\\s*kr\\s*do|open|lagao)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+        val openQuery = openM?.groupValues?.get(1)?.trim()
+            ?: if (APP_ALIASES.containsKey(cleaned)) cleaned else null
+        if (openQuery != null) {
+            val (label, pkg) = resolvePackageOnDevice(context, openQuery)
             val p = makePlan("open_app", label, pkg, "Launch $label", "Open $label", label, "", false, listOf(step("launch_app", mapOf("package" to pkg, "app_name" to label))))
             return JSONObject().apply { put("reply", "Opening $label."); put("plan", p); put("execute_now", true) }
         }
@@ -383,11 +479,23 @@ object JarvisLocalEngine {
         return null
     }
 
-    private fun executeViaAccessibility(plan: JSONObject): JSONObject {
+    private fun executeViaAccessibility(context: Context, plan: JSONObject): JSONObject {
+        val actionType = plan.optString("action_type")
+        if (actionType == "open_app") {
+            val pkg = plan.optString("package_name")
+            val lbl = plan.optString("app_name")
+            val (ok, msg) = launchAppDirect(context, pkg, lbl)
+            plan.put("status", if (ok) "executed" else "failed")
+            synchronized(recentActions) { recentActions.add(0, plan) }
+            return JSONObject().apply {
+                put("ok", ok)
+                put("message", msg)
+            }
+        }
         val acc = JarvisAccessibilityService.instance
             ?: return JSONObject().apply {
                 put("ok", false)
-                put("message", "Accessibility permission is OFF. Open SETTINGS -> Enable Accessibility for JARVIS.")
+                put("message", "Accessibility permission is OFF. Open SETTINGS -> Enable Accessibility for JARVIS so I can tap, scroll & type inside apps.")
             }
         val res = acc.executePlan(plan)
         res.optJSONArray("nodes")?.let { latestNodes = it }
@@ -421,7 +529,7 @@ object JarvisLocalEngine {
             httpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string() ?: ""
                 if (!resp.isSuccessful) {
-                    "Gemini request returned HTTP ${resp.code}. Check your API key in LINK tab."
+                    "Gemini request returned HTTP ${resp.code}. Check your API key in SETTINGS."
                 } else {
                     val obj = JSONObject(raw)
                     val cands = obj.optJSONArray("candidates")
@@ -508,7 +616,7 @@ object JarvisLocalEngine {
                 val appQ = body.optString("app", "").trim()
                 val (label, pkg) = resolvePackageOnDevice(context, appQ)
                 val plan = makePlan("open_app", label, pkg, "Launch $label", "Open $label", label, "", false, listOf(step("launch_app", mapOf("package" to pkg, "app_name" to label))))
-                val res = executeViaAccessibility(plan)
+                val res = executeViaAccessibility(context, plan)
                 JSONObject().put("ok", res.optBoolean("ok")).put("message", res.optString("message")).put("plan", plan).toString()
             }
 
@@ -536,16 +644,16 @@ object JarvisLocalEngine {
                         }
                     }
                 }
-                val res = executeViaAccessibility(plan)
+                val res = executeViaAccessibility(context, plan)
                 val ok = res.optBoolean("ok")
                 val reply = if (ok) "Done on ${plan.optString("app_name")}: ${res.optString("message")}" else res.optString("message")
-                JSONObject().put("ok", ok).put("reply", reply).put("plan", plan).toString()
+                JSONObject().put("ok", ok).put("provider", "local-confirm").put("reply", reply).put("plan", plan).toString()
             }
 
             "/api/cancel" -> {
                 val aid = body.optString("action_id", "")
                 val plan = pendingPlans.remove(aid)
-                JSONObject().put("ok", true).put("reply", if (plan != null) "Cancelled: ${plan.optString("title")}." else "Cancelled.").toString()
+                JSONObject().put("ok", true).put("provider", "local-cancel").put("reply", if (plan != null) "Cancelled: ${plan.optString("title")}." else "Cancelled.").toString()
             }
 
             "/api/chat" -> {
@@ -569,6 +677,7 @@ object JarvisLocalEngine {
                     if (intent == true) {
                         val confRes = JSONObject(handleLocalApi(context, "/api/confirm", JSONObject().put("action_id", latestEntry.key).toString()))
                         return JSONObject().apply {
+                            put("provider", "local-confirm")
                             put("reply", confRes.optString("reply"))
                             put("executed", confRes.optBoolean("ok"))
                             put("pending_actions", JSONArray().apply { pendingPlans.values.forEach { put(it) } })
@@ -578,6 +687,7 @@ object JarvisLocalEngine {
                     if (intent == false) {
                         val cancRes = JSONObject(handleLocalApi(context, "/api/cancel", JSONObject().put("action_id", latestEntry.key).toString()))
                         return JSONObject().apply {
+                            put("provider", "local-cancel")
                             put("reply", cancRes.optString("reply"))
                             put("executed", false)
                             put("pending_actions", JSONArray().apply { pendingPlans.values.forEach { put(it) } })
@@ -592,15 +702,18 @@ object JarvisLocalEngine {
                     if (plan.optBoolean("requires_confirmation", false)) {
                         pendingPlans[plan.getString("action_id")] = plan
                         return JSONObject().apply {
+                            put("provider", "local-phone")
                             put("reply", routed.getString("reply"))
                             put("pending_actions", JSONArray().put(plan))
                             put("await_voice_confirm", true)
                             put("executed", false)
                         }.toString()
                     }
-                    val exec = executeViaAccessibility(plan)
+                    val exec = executeViaAccessibility(context, plan)
                     val ok = exec.optBoolean("ok")
                     return JSONObject().apply {
+                        put("provider", "local-phone")
+                        put("action_type", plan.optString("action_type"))
                         put("reply", if (ok) routed.getString("reply") else exec.optString("message"))
                         put("pending_actions", JSONArray())
                         put("await_voice_confirm", false)

@@ -19,6 +19,7 @@
     voiceEnabled: localStorage.getItem('jarvis_voice_on') !== '0',
     voiceLang: localStorage.getItem('jarvis_voice_lang') || 'en-IN',
     handsFree: localStorage.getItem('jarvis_hands_free') !== '0',
+    liveSession: false,
     pendingActions: [],
     recognizing: false,
     autoFollowUpArmed: false,
@@ -62,7 +63,7 @@
 
     coreCtx.clearRect(0, 0, w, h);
 
-    const isBusy = state.coreState === 'LISTENING' || state.coreState === 'THINKING' || state.coreState === 'SPEAKING';
+    const isBusy = state.coreState === 'LISTENING' || state.coreState === 'THINKING' || state.coreState === 'SPEAKING' || state.liveSession;
     const speedMult = state.coreState === 'THINKING' ? 2.4 : isBusy ? 1.55 : 0.75;
     const pulse = Math.sin(t * 2.2) * (isBusy ? 5.5 : 2.5);
 
@@ -100,7 +101,7 @@
     coreCtx.arc(cx, cy, 31 + pulse * 0.4, 0, Math.PI * 2);
     coreCtx.fill();
 
-    qs('#core-state-lbl').textContent = state.coreState;
+    qs('#core-state-lbl').textContent = state.liveSession && state.coreState === 'IDLE' ? 'LIVE' : state.coreState;
 
     // Waveform
     const ww = waveCanvas.width;
@@ -189,7 +190,7 @@
     feed.scrollTop = feed.scrollHeight;
   }
 
-  /* ---------------- 3. Navigation & Header Actions ---------------- */
+  /* ---------------- 3. Navigation (CORE | STUDIO | SETTINGS) ---------------- */
   function switchTab(tabName) {
     qsa('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
     qsa('.tab-view').forEach((v) => v.classList.toggle('active', v.id === `tab-${tabName}`));
@@ -202,23 +203,29 @@
 
   qs('#hdr-settings-btn').addEventListener('click', () => switchTab('settings'));
 
-  /* ---------------- 4. Native Android Status & Bubble ---------------- */
+  /* ---------------- 4. Native Android Status & Gemini-Style Live Orb ---------------- */
+  function syncLiveButtons() {
+    const active = state.liveSession || Boolean(state.nativeStatus.bubble_running);
+    const bubbleBtn = qs('#bubble-btn');
+    bubbleBtn.classList.toggle('active', active);
+    qs('.chip-lbl', bubbleBtn).textContent = active ? 'LIVE ON' : 'LIVE';
+
+    const dockBtn = qs('#live-dock-btn');
+    if (dockBtn) {
+      dockBtn.classList.toggle('active', active);
+      qs('.live-txt', dockBtn).textContent = active ? 'ON' : 'LIVE';
+    }
+  }
+
   function applyNativeStatus(rawObj) {
     state.nativeStatus = { ...state.nativeStatus, ...rawObj };
     const ns = state.nativeStatus;
-
-    const bubbleBtn = qs('#bubble-btn');
-    bubbleBtn.classList.toggle('active', Boolean(ns.bubble_running));
-    qs('.chip-lbl', bubbleBtn).textContent = ns.bubble_running ? 'LIVE ON' : 'LIVE';
+    syncLiveButtons();
 
     const nativeCard = qs('#android-native-card');
     const srvFields = qs('#native-server-fields');
-    if (nativeCard) {
-      nativeCard.classList.toggle('hidden', !ns.is_native);
-    }
-    if (srvFields) {
-      srvFields.classList.toggle('hidden', !ns.is_native);
-    }
+    if (nativeCard) nativeCard.classList.toggle('hidden', !ns.is_native);
+    if (srvFields) srvFields.classList.toggle('hidden', !ns.is_native);
 
     if (ns.is_native) {
       const bBtn = qs('#set-bubble-btn');
@@ -230,19 +237,14 @@
       wBtn.classList.toggle('on', Boolean(ns.wake_enabled));
 
       const accLbl = qs('#set-acc-status');
-      const accPill = qs('#apps-acc-pill');
       accLbl.textContent = ns.accessibility
-        ? 'ACTIVE — taps, typing & CapCut automation enabled'
+        ? 'ACTIVE — taps, scroll, typing & CapCut automation enabled'
         : 'OFF — tap Open to enable JARVIS Accessibility';
-      if (accPill) {
-        accPill.textContent = ns.accessibility ? 'ACC ON' : 'ACC OFF';
-        accPill.classList.toggle('ok', Boolean(ns.accessibility));
-      }
 
       const ovlLbl = qs('#set-ovl-status');
       ovlLbl.textContent = ns.overlay
-        ? 'GRANTED — Live Bubble & wake-over-apps ready'
-        : 'OFF — tap Grant to allow floating overlay';
+        ? 'GRANTED — Live Orb stays active over any app'
+        : 'OFF — tap Grant so Live Orb stays open over WhatsApp/CapCut';
 
       const badge = qs('#native-mode-badge');
       badge.textContent = ns.standalone ? 'STANDALONE' : 'PC LINKED';
@@ -274,32 +276,54 @@
     } catch (_) {}
   };
 
-  function toggleFloatingLiveBubble() {
+  function toggleLiveExperience() {
     if (!isNativeApk() || typeof window.JarvisAndroid.setFloatingBubbleEnabled !== 'function') {
-      addChatMessage(
-        'assistant',
-        'Floating Gemini-Live Bubble runs inside the JARVIS Android APK. Download it from SETTINGS -> Install JARVIS Android APK.',
-        'APK FEATURE'
-      );
+      // Browser fallback: toggle continuous in-page Live session
+      state.liveSession = !state.liveSession;
+      syncLiveButtons();
+      if (state.liveSession) {
+        addChatMessage('assistant', 'Live Mode ON! Speak commands continuously. (Install APK from SETTINGS for floating Live Orb over other apps.)', 'LIVE');
+        startListening({ autoFollowUp: true });
+      } else {
+        updateVoiceHint();
+      }
       return;
     }
+
     refreshNativeStatus();
-    const target = !state.nativeStatus.bubble_running;
-    const ok = window.JarvisAndroid.setFloatingBubbleEnabled(target);
-    if (ok) {
-      applyNativeStatus({ bubble_running: target });
-      if (target) {
-        addChatMessage(
-          'assistant',
-          'JARVIS Live Floating Orb launched! Drag it anywhere & tap to speak commands over CapCut, WhatsApp, or Instagram.',
-          'LIVE BUBBLE'
-        );
-      }
+    if (state.nativeStatus.bubble_running || state.liveSession) {
+      state.liveSession = false;
+      window.JarvisAndroid.setFloatingBubbleEnabled(false);
+      applyNativeStatus({ bubble_running: false });
+      updateVoiceHint();
+      return;
+    }
+
+    // Request / launch Floating Live Orb with continuous listening ON!
+    const launched = window.JarvisAndroid.setFloatingBubbleEnabled(true);
+    if (launched) {
+      state.liveSession = true;
+      applyNativeStatus({ bubble_running: true });
+      addChatMessage(
+        'assistant',
+        'JARVIS Live Orb launched! Now open WhatsApp, CapCut, or Instagram — JARVIS stays floating & listening continuously step-by-step.',
+        'LIVE ORB'
+      );
+    } else {
+      // Overlay screen opened; also keep in-app continuous Live ready immediately!
+      state.liveSession = true;
+      syncLiveButtons();
+      addChatMessage(
+        'assistant',
+        'Allow "Display over other apps" on the screen that just opened — then JARVIS Live Orb will automatically start floating over WhatsApp, CapCut & every app!',
+        'PERMISSION'
+      );
     }
   }
 
-  qs('#bubble-btn').addEventListener('click', toggleFloatingLiveBubble);
-  qs('#cc-bubble-btn').addEventListener('click', toggleFloatingLiveBubble);
+  qs('#bubble-btn').addEventListener('click', toggleLiveExperience);
+  qs('#live-dock-btn').addEventListener('click', toggleLiveExperience);
+  qs('#cc-bubble-btn').addEventListener('click', toggleLiveExperience);
 
   /* ---------------- 5. Voice Recognition & Neural Audio ---------------- */
   let ttsDoneCallback = null;
@@ -399,33 +423,57 @@
     }
   };
 
+  window.__jarvisVoicePartial = (partialText) => {
+    if (partialText && partialText.trim()) {
+      qs('#voice-status').textContent = `Hearing: ${partialText.trim()}`;
+    }
+  };
+
   window.__jarvisVoiceResult = (spokenText) => {
     state.recognizing = false;
     state.autoFollowUpArmed = false;
     qs('#mic-btn').classList.remove('listening');
     if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
     updateVoiceHint();
-    if (spokenText && spokenText.trim()) {
-      sendCommand(spokenText.trim(), true);
+    const clean = (spokenText || '').trim();
+    if (!clean) {
+      if (state.liveSession) setTimeout(() => startListening({ autoFollowUp: true }), 280);
+      return;
     }
+    if (['stop listening', 'band karo', 'bas karo', 'sleep jarvis', 'stop live'].includes(clean.toLowerCase())) {
+      state.liveSession = false;
+      syncLiveButtons();
+      speakText('Standing by, Sir.');
+      return;
+    }
+    sendCommand(clean, true);
   };
 
-  window.__jarvisVoiceError = () => {
+  window.__jarvisVoiceError = (code) => {
     state.recognizing = false;
-    state.autoFollowUpArmed = false;
     qs('#mic-btn').classList.remove('listening');
     if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
+    const wasFollowUp = state.autoFollowUpArmed;
+    state.autoFollowUpArmed = false;
+    if (code !== 9 && (state.liveSession || (wasFollowUp && (code === 6 || code === 7 || code === 8)))) {
+      const waitMs = code === 8 ? 850 : 350;
+      setTimeout(() => startListening({ autoFollowUp: true }), waitMs);
+      return;
+    }
+    qs('#voice-status').textContent = code === 9
+      ? 'Allow Microphone permission for JARVIS'
+      : 'No speech caught — tap Mic or LIVE to speak';
   };
 
   function startListening(opts = {}) {
     if (state.recognizing) return;
     if (isNativeApk()) {
       state.recognizing = true;
-      state.autoFollowUpArmed = Boolean(opts.autoFollowUp);
+      state.autoFollowUpArmed = Boolean(opts.autoFollowUp || state.liveSession);
       state.coreState = 'LISTENING';
       qs('#mic-btn').classList.add('listening');
       qs('#voice-status').textContent = opts.autoFollowUp
-        ? 'Say "Yes bhejdo" / "Naa" to confirm…'
+        ? 'Listening • Speak next command (or Yes/No)…'
         : 'Listening… Speak English, Hinglish or Hindi';
       window.JarvisAndroid.startVoiceInput(state.voiceLang);
       return;
@@ -438,33 +486,41 @@
     }
     const rec = new Rec();
     rec.lang = state.voiceLang;
-    rec.interimResults = false;
+    rec.interimResults = true;
     rec.maxAlternatives = 1;
     state.recognizing = true;
+    state.autoFollowUpArmed = Boolean(opts.autoFollowUp || state.liveSession);
     state.coreState = 'LISTENING';
     qs('#mic-btn').classList.add('listening');
-    qs('#voice-status').textContent = opts.autoFollowUp
-      ? 'Say "Yes bhejdo" / "No" to confirm…'
-      : 'Listening… Speak clearly';
+    qs('#voice-status').textContent = 'Listening… Speak clearly';
 
+    let finalStr = '';
     rec.onresult = (ev) => {
-      const spoken = ev.results?.[0]?.[0]?.transcript || '';
-      window.__jarvisVoiceResult(spoken);
+      let interim = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        if (ev.results[i].isFinal) finalStr += ev.results[i][0].transcript;
+        else interim += ev.results[i][0].transcript;
+      }
+      if (interim) window.__jarvisVoicePartial(interim);
+      if (finalStr) {
+        window.__jarvisVoiceResult(finalStr);
+      }
     };
-    rec.onerror = () => window.__jarvisVoiceError();
+    rec.onerror = (ev) => window.__jarvisVoiceError(ev?.error === 'no-speech' ? 6 : 7);
     rec.onend = () => {
-      state.recognizing = false;
-      qs('#mic-btn').classList.remove('listening');
-      if (state.coreState === 'LISTENING') state.coreState = 'IDLE';
-      updateVoiceHint();
+      if (state.recognizing && !finalStr) {
+        window.__jarvisVoiceError(7);
+      }
     };
     rec.start();
   }
 
   function updateVoiceHint() {
-    qs('#voice-status').textContent = state.handsFree
-      ? 'Hands-free ON • Natural JARVIS RP Voice'
-      : 'Tap mic & speak English / Hinglish / Hindi';
+    qs('#voice-status').textContent = state.liveSession
+      ? 'LIVE ON • Speak continuously across WhatsApp, CapCut & apps'
+      : (state.handsFree
+        ? 'Tap LIVE for continuous voice over WhatsApp, CapCut & all apps'
+        : 'Tap mic & speak English / Hinglish / Hindi');
   }
 
   /* ---------------- 6. Theme & Confirm Actions ---------------- */
@@ -505,6 +561,9 @@
       const editBox = card.querySelector('.confirm-edit');
       editBox.value = act.payload_text || act.summary || '';
       card.querySelector('.btn-confirm').addEventListener('click', async () => {
+        if ((state.liveSession || state.handsFree) && isNativeApk() && typeof window.JarvisAndroid.ensureLiveOverlayHandoff === 'function') {
+          window.JarvisAndroid.ensureLiveOverlayHandoff();
+        }
         const res = await api('/api/confirm', 'POST', {
           action_id: act.action_id,
           payload_text: editBox.value,
@@ -533,7 +592,7 @@
     const online = bridge.android_connected || bridge.adb_connected || isNativeApk();
     dot.classList.toggle('online', Boolean(online));
 
-    if (bridge.standalone_mode) {
+    if (bridge.standalone_mode || bridge.standalone) {
       sub.textContent = bridge.accessibility_enabled ? 'STANDALONE • ACC ON' : 'STANDALONE PHONE';
     } else if (bridge.android_connected) {
       sub.textContent = `${bridge.android_device || 'PHONE'} • ${bridge.accessibility_enabled ? 'ACC ON' : 'ACC OFF'}`;
@@ -545,11 +604,11 @@
 
     const kv = qs('#bridge-details');
     if (kv) {
-      if (bridge.standalone_mode) {
+      if (bridge.standalone_mode || bridge.standalone) {
         kv.innerHTML = [
           `Mode: <b>Standalone Phone APK</b>`,
           `Accessibility Agent: <b>${bridge.accessibility_enabled ? 'ENABLED' : 'OFF (Open Settings above)'}</b>`,
-          `Device Gemini AI: <b>${bridge.device_gemini_configured ? 'CONFIGURED' : 'LOCAL ACTIONS ONLY'}</b>`,
+          `Device Gemini AI: <b>${bridge.has_device_gemini_key || bridge.device_gemini_configured ? 'CONFIGURED' : 'LOCAL ACTIONS ONLY'}</b>`,
         ].join('<br>');
       } else {
         kv.innerHTML = [
@@ -562,36 +621,17 @@
     if (Array.isArray(bridge.latest_screen_nodes)) renderScreenNodes(bridge.latest_screen_nodes);
   }
 
-  function renderAppsGrid(apps) {
-    const grid = qs('#apps-grid');
-    grid.innerHTML = '';
-    for (const app of apps) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'app-tile';
-      const initial = (app.name || 'A').slice(0, 1).toUpperCase();
-      btn.innerHTML = `
-        <div class="app-badge">${app.name === 'CapCut' ? '✂' : initial}</div>
-        <div class="app-name">${app.name}</div>
-      `;
-      btn.addEventListener('click', async () => {
-        const res = await api('/api/app/launch', 'POST', { app: app.name });
-        addChatMessage('assistant', res.message || `Opening ${app.name}`, 'APP');
-      });
-      grid.appendChild(btn);
-    }
-  }
-
   function renderScreenNodes(nodes) {
     const box = qs('#screen-nodes');
     box.innerHTML = '';
-    for (const n of nodes.slice(0, 18)) {
+    const valid = (nodes || []).filter((n) => (n.label || '').trim());
+    box.classList.toggle('hidden', valid.length === 0);
+    for (const n of valid.slice(0, 14)) {
       const label = (n.label || '').trim();
-      if (!label) continue;
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.className = 'node-chip';
-      chip.textContent = label.slice(0, 26);
+      chip.textContent = label.slice(0, 22);
       chip.addEventListener('click', () => sendCommand(`tap ${label}`));
       box.appendChild(chip);
     }
@@ -602,6 +642,14 @@
     if (!text) return;
     addChatMessage('user', text);
     state.coreState = 'THINKING';
+
+    // If launching an app during Live / Voice mode, arm the Floating Live Bubble BEFORE leaving the Activity!
+    const mightSwitchApp = /\b(?:open|launch|start|kholo|khol|chalao|chalu|whatsapp|instagram|insta|capcut|youtube|linkedin|chrome|spotify|gmail|snapchat|telegram)\b/i.test(text);
+    if ((fromVoice || state.liveSession) && mightSwitchApp && isNativeApk() && typeof window.JarvisAndroid.ensureLiveOverlayHandoff === 'function') {
+      const handedOff = window.JarvisAndroid.ensureLiveOverlayHandoff();
+      if (handedOff) applyNativeStatus({ bubble_running: true });
+    }
+
     try {
       const res = await api('/api/chat', 'POST', { text });
       if (typeof res.combat_core === 'boolean') applyThemeState(res.combat_core);
@@ -612,14 +660,15 @@
       const needsConfirmFollowUp = Boolean(
         res.await_voice_confirm || (res.pending_actions && res.pending_actions.length)
       );
+      const keepContinuous = state.liveSession || needsConfirmFollowUp;
       if (res.reply) {
         addChatMessage('assistant', res.reply, res.provider ? `${res.provider.toUpperCase()}` : 'JARVIS');
         speakText(res.reply, () => {
-          if (needsConfirmFollowUp && (fromVoice || state.handsFree)) {
+          if (keepContinuous && (fromVoice || state.handsFree || state.liveSession)) {
             startListening({ autoFollowUp: true });
           }
         });
-      } else if (needsConfirmFollowUp && (fromVoice || state.handsFree)) {
+      } else if (keepContinuous && (fromVoice || state.handsFree || state.liveSession)) {
         startListening({ autoFollowUp: true });
       }
     } catch (_) {
@@ -667,7 +716,7 @@
     tileEl.classList.add('ready');
 
     if (isStandaloneApk()) {
-      qs('#studio-status').textContent = 'Standalone mode: link PC Server in SETTINGS to auto-render matched MP4s, or use CapCut + Live Orb below.';
+      qs('#studio-status').textContent = 'Standalone mode: link PC Server in SETTINGS to auto-render matched MP4s, or tap Start Live Orb below to edit live inside CapCut!';
       return;
     }
 
@@ -761,6 +810,9 @@
   });
 
   qs('#cc-open-btn').addEventListener('click', async () => {
+    if (isNativeApk() && typeof window.JarvisAndroid.ensureLiveOverlayHandoff === 'function') {
+      window.JarvisAndroid.ensureLiveOverlayHandoff();
+    }
     const res = await api('/api/app/launch', 'POST', { app: 'CapCut' });
     addChatMessage('assistant', res.message || 'Opening CapCut', 'CAPCUT');
   });
@@ -822,13 +874,12 @@
       if (unpairBtn) unpairBtn.classList.toggle('hidden', standalone);
 
       renderBridge(data.bridge);
-      renderAppsGrid(data.apps || []);
       if ((data.messages || []).length === 0) {
         addChatMessage(
           'assistant',
           standalone
-            ? 'JARVIS Standalone Phone Agent ready. Tap LIVE above for the draggable overlay orb, or open SETTINGS for Accessibility & wake permissions.'
-            : 'JARVIS Mobile Agent online, Sir. Control apps, auto-edit reference videos in STUDIO, or use the Live Orb.',
+            ? 'JARVIS Phone Agent ready. Tap the glowing LIVE button below to float JARVIS over WhatsApp, CapCut & every app — it stays listening step-by-step!'
+            : 'JARVIS Mobile Agent online, Sir. Tap LIVE for continuous voice over apps, or use STUDIO to auto-edit videos.',
           'READY'
         );
       } else {
@@ -847,20 +898,10 @@
     sendCommand(txt);
   });
 
-  qs('#mic-btn').addEventListener('click', () => startListening({ autoFollowUp: false }));
+  qs('#mic-btn').addEventListener('click', () => startListening({ autoFollowUp: state.liveSession }));
 
   qsa('.q-chip, [data-cmd]').forEach((btn) => {
-    btn.addEventListener('click', () => sendCommand(btn.dataset.cmd || btn.textContent));
-  });
-
-  qsa('[data-nav]').forEach((btn) => {
-    btn.addEventListener('click', () => sendCommand(btn.dataset.nav));
-  });
-
-  qs('#refresh-screen-btn').addEventListener('click', async () => {
-    const res = await api('/api/screen/refresh', 'POST', {});
-    addChatMessage('assistant', res.message || 'Inspecting screen…', 'UI TREE');
-    if (res.nodes) renderScreenNodes(res.nodes);
+    btn.addEventListener('click', () => sendCommand(btn.dataset.cmd || btn.textContent, true));
   });
 
   async function toggleCombat() {
@@ -904,7 +945,7 @@
   });
 
   // Settings: Native APK Controls
-  qs('#set-bubble-btn').addEventListener('click', toggleFloatingLiveBubble);
+  qs('#set-bubble-btn').addEventListener('click', toggleLiveExperience);
   qs('#set-wake-btn').addEventListener('click', () => {
     if (!isNativeApk() || typeof window.JarvisAndroid.setWakeEnabled !== 'function') return;
     const next = !state.nativeStatus.wake_enabled;
