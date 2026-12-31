@@ -31,6 +31,7 @@ object JarvisLocalEngine {
     private val pendingPlans = ConcurrentHashMap<String, JSONObject>()
     private val recentActions = mutableListOf<JSONObject>()
     private val recentMessages = mutableListOf<JSONObject>()
+    private val deviceChatHistory = mutableListOf<Pair<String, String>>()
     private var latestNodes = JSONArray()
     private var combatCore: Boolean = false
     @Volatile
@@ -169,7 +170,11 @@ object JarvisLocalEngine {
             .trim()
         APP_ALIASES[clean]?.let { return it }
         for ((alias, pair) in APP_ALIASES) {
-            if (clean.contains(alias)) return pair
+            if (alias.length <= 3) {
+                if (Regex("\\b${Regex.escape(alias)}\\b").containsMatchIn(clean)) return pair
+            } else if (clean.contains(alias)) {
+                return pair
+            }
         }
         // Dynamic lookup across ALL installed launcher apps on whichever phone is running this APK
         val pm = context.packageManager
@@ -608,9 +613,14 @@ object JarvisLocalEngine {
         val openQuery = openM?.groupValues?.get(1)?.trim()
             ?: if (APP_ALIASES.containsKey(cleaned)) cleaned else null
         if (openQuery != null) {
+            val cleanTarget = openQuery.lowercase(Locale.ROOT)
             val (label, pkg) = resolvePackageOnDevice(context, openQuery)
-            val p = makePlan("open_app", label, pkg, "Launch $label", "Open $label", label, "", false, listOf(step("launch_app", mapOf("package" to pkg, "app_name" to label))))
-            return JSONObject().apply { put("reply", "Opening $label."); put("plan", p); put("execute_now", true) }
+            val looksKnownOrApp = pkg.contains('.') || pkg != cleanTarget || cleaned.contains(" app")
+            val conversationalWords = setOf("kaise", "kya", "kyu", "kyon", "how", "what", "why", "who", "when", "where")
+            if (looksKnownOrApp && !conversationalWords.contains(cleanTarget)) {
+                val p = makePlan("open_app", label, pkg, "Launch $label", "Open $label", label, "", false, listOf(step("launch_app", mapOf("package" to pkg, "app_name" to label))))
+                return JSONObject().apply { put("reply", "Opening $label."); put("plan", p); put("execute_now", true) }
+            }
         }
 
         return null
@@ -1061,11 +1071,19 @@ object JarvisLocalEngine {
         }
 
         // 3. Universal fuzzy match across LIVE visible UI elements inside ANY open app!
+        val hasExplicitUiVerb = Regex("\\b(?:tap|click|press|select|dabao|click\\s*karo|tap\\s*karo)\\b").containsMatchIn(lower)
+        val isCasualChat = Regex(
+            "\\b(?:kaise|kaisa|kaisi|kya|kyu|kyon|kab|kaun|kahan|hello|hi|hey|hii|hlo|aur|bhai|yaar|dost|how|what|why|who|when|where|good\\s+morning|good\\s+night|thanks|thank\\s+you|acha|accha|theek|thik|mast|badhiya|badiya|sunao|batao)\\b",
+        ).containsMatchIn(lower)
+        if (!hasExplicitUiVerb && (isCasualChat || lower.endsWith("?"))) return null
+
         val stopWords = setOf(
-            "the", "a", "an", "to", "in", "on", "of", "for", "my", "this", "that", "button", "option", "icon",
-            "tap", "click", "press", "select", "open", "karo", "krdo", "kar", "do", "dabao", "par", "pe", "pr", "ko", "me", "mein", "please", "jarvis",
+            "the", "and", "for", "my", "this", "that", "button", "option", "icon",
+            "tap", "click", "press", "select", "open", "karo", "krdo", "kar", "do",
+            "dabao", "par", "pe", "pr", "ko", "me", "mein", "please", "jarvis",
+            "kaise", "kya", "ho", "hai", "hain", "hum", "tum", "aap", "bhai", "yaar",
         )
-        val tokens = lower.replace(Regex("[^\\w\\s]"), " ").split(Regex("\\s+")).filter { it.length >= 2 && it !in stopWords }
+        val tokens = lower.replace(Regex("[^\\w\\s]"), " ").split(Regex("\\s+")).filter { it.length >= 3 && it !in stopWords }
         if (tokens.isEmpty()) return null
 
         val nodes = acc.dumpInteractiveNodes()
@@ -1078,8 +1096,9 @@ object JarvisLocalEngine {
             val lblLow = lbl.lowercase(Locale.ROOT)
             var score = 0
             for (tok in tokens) {
-                if (lblLow == tok) score += 4
-                else if (lblLow.contains(tok)) score += 2
+                if (lblLow == tok) score += 5
+                else if (Regex("\\b${Regex.escape(tok)}\\b").containsMatchIn(lblLow)) score += 3
+                else if (hasExplicitUiVerb && lblLow.contains(tok)) score += 2
             }
             if (score > 0 && n.optBoolean("clickable", false)) score += 1
             if (score > bestScore) {
@@ -1087,7 +1106,8 @@ object JarvisLocalEngine {
                 bestNode = n
             }
         }
-        if (bestNode != null && bestScore >= 2) {
+        val minScore = if (hasExplicitUiVerb) 3 else 5
+        if (bestNode != null && bestScore >= minScore) {
             val label = bestNode.optString("label")
             val p = makePlan(
                 "tap", "Active Screen", acc.getActivePackageName(),
@@ -1110,17 +1130,35 @@ object JarvisLocalEngine {
         val prefs = context.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
         val key = prefs.getString("device_gemini_key", "")?.trim() ?: ""
         if (key.isEmpty()) {
-            return "Standalone Phone Mode active. Try WhatsApp/Instagram/LinkedIn/App commands directly, or add your own Gemini API key in SETTINGS for full conversational AI."
+            val lower = userText.lowercase(Locale.ROOT).trim()
+            if (Regex("\\b(?:kaise|kaisa|kaisi|kya haal|how are you|what'?s up|sup)\\b").containsMatchIn(lower)) {
+                return "Sab badhiya yaar! Tu suna, kya scene chal raha hai aaj?"
+            }
+            if (Regex("\\b(?:hi|hello|hey|hii|hlo|namaste|aur bhai)\\b").containsMatchIn(lower)) {
+                return "Hey bhai! Bolo kya haal hai, kya karna hai aaj?"
+            }
+            return "Main abhi offline phone mode me hoon yaar — WhatsApp/Instagram/App commands seedha bol de, ya full casual AI chat ke liye SETTINGS me apna Gemini API key save kar de."
         }
         val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=$key"
-        val sys = "You are J.A.R.V.I.S Phone Agent. Reply calmly, wittily, and concisely in 1-2 sentences like Tony Stark's JARVIS in the same language (English, Hindi, or Hinglish)."
+        val sys = "You are J.A.R.V.I.S., talking warmly and naturally like a close real friend ('bhai / yaar' tone in casual Hinglish, warm human buddy in English). Always reply directly to what the user just asked in 1-3 crisp sentences, matching their language (Hinglish, Hindi, or English). Never dump random device specs or robotic capability lists unless asked."
+        val contentsArr = JSONArray()
+        val histCopy = synchronized(deviceChatHistory) { deviceChatHistory.toList() }
+        for ((role, msg) in histCopy) {
+            contentsArr.put(JSONObject().apply {
+                put("role", role)
+                put("parts", JSONArray().put(JSONObject().put("text", msg)))
+            })
+        }
+        contentsArr.put(JSONObject().apply {
+            put("role", "user")
+            put("parts", JSONArray().put(JSONObject().put("text", userText)))
+        })
         val bodyJson = JSONObject().apply {
-            put("contents", JSONArray().put(JSONObject().apply {
-                put("parts", JSONArray().put(JSONObject().put("text", "$sys\n\nUser: $userText")))
-            }))
+            put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
+            put("contents", contentsArr)
             put("generationConfig", JSONObject().apply {
-                put("temperature", 0.4)
-                put("maxOutputTokens", 180)
+                put("temperature", 0.55)
+                put("maxOutputTokens", 220)
             })
         }
         val req = Request.Builder()
@@ -1137,7 +1175,13 @@ object JarvisLocalEngine {
                     val cands = obj.optJSONArray("candidates")
                     val text = cands?.optJSONObject(0)?.optJSONObject("content")
                         ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text", "")
-                    text?.trim().orEmpty().ifEmpty { "Empty response from Gemini." }
+                    val replyText = text?.trim().orEmpty().ifEmpty { "Empty response from Gemini." }
+                    synchronized(deviceChatHistory) {
+                        deviceChatHistory.add(Pair("user", userText))
+                        deviceChatHistory.add(Pair("model", replyText))
+                        while (deviceChatHistory.size > 12) deviceChatHistory.removeAt(0)
+                    }
+                    replyText
                 }
             }
         }.getOrElse { "Network error reaching Gemini: ${it.message}" }
@@ -1384,8 +1428,11 @@ object JarvisLocalEngine {
                     return universalRes.toString()
                 }
 
-                // Open-ended fallback: if Accessibility + Gemini key exist and prompt looks like an app UI task, try multi-step Vision agent
-                if (JarvisAccessibilityService.instance != null && hasGemKey && Regex("\\b(?:karo|krdo|click|tap|edit|open|send|post|search|play|lagao|banao|dikhao|chala)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
+                // Open-ended fallback: if Accessibility + Gemini key exist and prompt is an explicit phone UI command (not casual conversation), try multi-step Vision agent
+                val isQuestionOrCasual = lower.endsWith("?") || Regex(
+                    "\\b(?:kaise|kaisa|kaisi|kyu|kyon|what|how|why|who|when|where|batao|samjhao|explain|matlab)\\b",
+                ).containsMatchIn(lower)
+                if (!isQuestionOrCasual && JarvisAccessibilityService.instance != null && hasGemKey && Regex("\\b(?:karo|krdo|click|tap|edit|open|send|post|search|play|lagao|banao|dikhao|chala)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
                     val goalMsg = runLiveGoalAgent(context, text) {}
                     return JSONObject().apply {
                         put("provider", "local-agent")

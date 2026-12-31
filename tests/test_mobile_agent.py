@@ -679,6 +679,17 @@ def test_multi_clip_ranking_crop_export_and_screen_share_analyze(tmp_path: Path,
 
     html = (Path(__file__).resolve().parent.parent / "mobile" / "webapp" / "index.html").read_text(encoding="utf-8")
     assert 'id="cc-live-edit-btn"' in html
+    assert 'id="pwa-install-btn"' in html
+    assert '<a id="apk-download-btn"' not in html
     # Relative asset URLs required so file:///android_asset/webapp/index.html loads CSS & JS cleanly on real devices
     assert 'href="styles.css"' in html and 'src="app.js"' in html
     assert 'href="/styles.css"' not in html and 'src="/app.js"' not in html
+
+    # Word-boundary package matching prevents casual words ("exit", "water", "night", "kaise open") hijacking chat
+    from mobile.phone_actions import resolve_app_package
+    assert resolve_app_package("exit")[1] == "exit"
+    assert resolve_app_package("water")[1] == "water"
+    assert resolve_app_package("night")[1] == "night"
+    assert not parse_mobile_command("kaise").handled
+    assert not parse_mobile_command("kaise ho").handled
+    assert not parse_mobile_command("kaise open").handled

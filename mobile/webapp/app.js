@@ -1044,16 +1044,16 @@
       const adbWrap = qs('#adb-wrap');
       if (adbWrap) adbWrap.classList.toggle('hidden', standalone);
 
+      const pwaBtn = qs('#pwa-install-btn');
+      if (pwaBtn) pwaBtn.classList.toggle('hidden', standalone);
+
       const dlBtn = qs('#apk-download-btn');
       if (dlBtn) {
-        if (standalone) {
+        if (standalone || data.apk_ready !== true) {
           dlBtn.classList.add('hidden');
         } else {
           dlBtn.classList.remove('hidden');
-          dlBtn.href = `/download/jarvis-phone-agent.apk?token=${encodeURIComponent(state.token)}`;
-          dlBtn.textContent = data.apk_ready
-            ? '⬇ INSTALL JARVIS ANDROID APK'
-            : '⬇ APK DOWNLOAD (BUILD REQUIRED)';
+          dlBtn.textContent = '⬇ ANDROID ACCESSIBILITY APK';
         }
       }
 
@@ -1172,6 +1172,61 @@
     qs('#adb-msg').textContent = res.message || 'Done.';
     if (res.bridge) renderBridge(res.bridge);
   });
+
+  let deferredInstallPrompt = null;
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+  });
+
+  const pwaInstallBtn = qs('#pwa-install-btn');
+  if (pwaInstallBtn) {
+    pwaInstallBtn.addEventListener('click', async () => {
+      const msgEl = qs('#apk-dl-msg');
+      if (deferredInstallPrompt) {
+        deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice;
+        deferredInstallPrompt = null;
+        if (msgEl) msgEl.textContent = choice.outcome === 'accepted' ? 'JARVIS added to your Home Screen!' : '';
+        return;
+      }
+      if (msgEl) {
+        msgEl.textContent = 'Open Chrome menu (⋮) -> Tap "Add to Home screen" / "Install app" to run JARVIS as a standalone Mobile App (no APK needed).';
+      }
+    });
+  }
+
+  const apkDlBtn = qs('#apk-download-btn');
+  if (apkDlBtn) {
+    apkDlBtn.addEventListener('click', async () => {
+      const msgEl = qs('#apk-dl-msg');
+      if (!state.token) return;
+      if (msgEl) msgEl.textContent = 'Checking APK package…';
+      try {
+        const dlUrl = `/download/jarvis-phone-agent.apk?token=${encodeURIComponent(state.token)}`;
+        const resp = await fetch(dlUrl);
+        const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+        if (!resp.ok || !ctype.includes('android.package-archive')) {
+          if (msgEl) {
+            msgEl.textContent = 'Restart PC JARVIS server (`python main.py`) before downloading APK, or tap INSTALL AS MOBILE APP above.';
+          }
+          return;
+        }
+        const blob = await resp.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = 'JarvisPhoneAgent.apk';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+        if (msgEl) msgEl.textContent = 'Downloading JarvisPhoneAgent.apk…';
+      } catch (_) {
+        if (msgEl) msgEl.textContent = 'Could not fetch APK from server.';
+      }
+    });
+  }
 
   qs('#unpair-btn').addEventListener('click', () => {
     localStorage.removeItem('jarvis_mobile_token');

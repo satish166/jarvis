@@ -112,7 +112,7 @@ def resolve_app_package(app_query: str) -> tuple[str, str]:
     if clean in APP_PACKAGES:
         return APP_PACKAGES[clean]
     for alias, (label, pkg) in APP_PACKAGES.items():
-        if alias in clean:
+        if re.search(rf"\b{re.escape(alias)}\b", clean):
             return label, pkg
     if "." in clean and " " not in clean:
         return clean.split(".")[-1].title(), clean
