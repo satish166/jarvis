@@ -1,4 +1,4 @@
-const CACHE_NAME = 'jarvis-mobile-v5';
+const CACHE_NAME = 'jarvis-mobile-v6';
 const ASSETS = ['/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {

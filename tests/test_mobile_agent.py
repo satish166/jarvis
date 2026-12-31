@@ -679,3 +679,6 @@ def test_multi_clip_ranking_crop_export_and_screen_share_analyze(tmp_path: Path,
 
     html = (Path(__file__).resolve().parent.parent / "mobile" / "webapp" / "index.html").read_text(encoding="utf-8")
     assert 'id="cc-live-edit-btn"' in html
+    # Relative asset URLs required so file:///android_asset/webapp/index.html loads CSS & JS cleanly on real devices
+    assert 'href="styles.css"' in html and 'src="app.js"' in html
+    assert 'href="/styles.css"' not in html and 'src="/app.js"' not in html
