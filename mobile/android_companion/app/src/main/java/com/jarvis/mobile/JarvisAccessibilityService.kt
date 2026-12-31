@@ -280,8 +280,98 @@ class JarvisAccessibilityService : AccessibilityService() {
                         "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
                         "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
                         "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+                        "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+                        "screenshot" -> {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+                            }
+                        }
                     }
                     logs.add("Nav ${params.optString("name")}")
+                }
+                "tap_shutter" -> {
+                    val root = rootInActiveWindow
+                    val shutterQueries = listOf(
+                        "shutter", "take photo", "take picture", "capture",
+                        "shutter_button", "camera_shutter", "take a photo", "photo",
+                    )
+                    var clicked = false
+                    if (root != null) {
+                        for (q in shutterQueries) {
+                            val hits = mutableListOf<AccessibilityNodeInfo>()
+                            findMatchingNodes(root, q, true, hits)
+                            val target = hits.firstOrNull { it.isClickable } ?: hits.firstOrNull()
+                            if (target != null && clickNodeOrAncestor(target)) {
+                                clicked = true
+                                break
+                            }
+                        }
+                    }
+                    if (!clicked) {
+                        val dm = resources.displayMetrics
+                        val w = dm.widthPixels.toFloat()
+                        val h = dm.heightPixels.toFloat()
+                        val nodes = dumpInteractiveNodes()
+                        var bestX = w * 0.50f
+                        var bestY = h * 0.845f
+                        var bestDist = Float.MAX_VALUE
+                        for (nIdx in 0 until nodes.length()) {
+                            val obj = nodes.getJSONObject(nIdx)
+                            if (!obj.optBoolean("clickable", false)) continue
+                            val nx = obj.optDouble("cx", 0.0).toFloat()
+                            val ny = obj.optDouble("cy", 0.0).toFloat()
+                            if (nx in (w * 0.32f)..(w * 0.68f) && ny in (h * 0.70f)..(h * 0.94f)) {
+                                val dist = kotlin.math.abs(nx - w * 0.50f) + kotlin.math.abs(ny - h * 0.84f)
+                                if (dist < bestDist) {
+                                    bestDist = dist
+                                    bestX = nx
+                                    bestY = ny
+                                }
+                            }
+                        }
+                        tapCoordinates(bestX, bestY)
+                        clicked = true
+                    }
+                    logs.add(if (clicked) "Shutter tapped" else "Shutter skipped")
+                }
+                "tap_first_media" -> {
+                    val dm = resources.displayMetrics
+                    val w = dm.widthPixels.toFloat()
+                    val h = dm.heightPixels.toFloat()
+                    val nodes = dumpInteractiveNodes()
+                    var pickedX = -1f
+                    var pickedY = -1f
+                    // Prefer duration-labeled video thumbnails (e.g. 00:08) or upper grid media cell
+                    for (nIdx in 0 until nodes.length()) {
+                        val obj = nodes.getJSONObject(nIdx)
+                        val lbl = obj.optString("label", "")
+                        val nx = obj.optDouble("cx", 0.0).toFloat()
+                        val ny = obj.optDouble("cy", 0.0).toFloat()
+                        if (ny in (h * 0.16f)..(h * 0.72f) && Regex("\\d{1,2}:\\d{2}").containsMatchIn(lbl)) {
+                            pickedX = nx
+                            pickedY = ny
+                            break
+                        }
+                    }
+                    if (pickedX < 0f) {
+                        for (nIdx in 0 until nodes.length()) {
+                            val obj = nodes.getJSONObject(nIdx)
+                            if (!obj.optBoolean("clickable", false)) continue
+                            val nx = obj.optDouble("cx", 0.0).toFloat()
+                            val ny = obj.optDouble("cy", 0.0).toFloat()
+                            if (ny in (h * 0.22f)..(h * 0.55f) && nx in (w * 0.05f)..(w * 0.95f)) {
+                                pickedX = nx
+                                pickedY = ny
+                                break
+                            }
+                        }
+                    }
+                    if (pickedX < 0f) {
+                        pickedX = w * 0.20f
+                        pickedY = h * 0.34f
+                    }
+                    tapCoordinates(pickedX, pickedY)
+                    logs.add("Selected top clip")
                 }
                 "scroll" -> {
                     val dir = params.optString("direction", "down").lowercase()

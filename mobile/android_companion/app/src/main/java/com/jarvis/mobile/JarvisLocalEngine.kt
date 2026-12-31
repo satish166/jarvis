@@ -2,6 +2,10 @@ package com.jarvis.mobile
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.net.Uri
+import android.provider.MediaStore
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -69,18 +73,72 @@ object JarvisLocalEngine {
         "gpay" to Pair("GPay", "com.google.android.apps.nbu.paisa.user"),
     )
 
+    internal fun openSystemCamera(context: Context, selfie: Boolean = false): Pair<Boolean, String> {
+        val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            if (selfie) {
+                putExtra("android.intent.extras.CAMERA_FACING", 1)
+                putExtra("android.intent.extras.LENS_FACING_FRONT", 1)
+                putExtra("com.google.assistant.extra.USE_FRONT_CAMERA", true)
+            }
+        }
+        return runCatching {
+            context.startActivity(intent)
+            Pair(true, if (selfie) "Selfie camera opened." else "Camera opened.")
+        }.getOrElse {
+            launchAppDirect(context, "com.android.camera2", "Camera")
+        }
+    }
+
+    private fun toggleTorch(context: Context, turnOn: Boolean): Pair<Boolean, String> {
+        return runCatching {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val camId = cm.cameraIdList.firstOrNull() ?: return Pair(false, "No camera flash found.")
+            cm.setTorchMode(camId, turnOn)
+            Pair(true, if (turnOn) "Flashlight turned ON." else "Flashlight turned OFF.")
+        }.getOrElse {
+            Pair(false, "Unable to toggle flashlight: ${it.message}")
+        }
+    }
+
+    private fun adjustPhoneVolume(context: Context, direction: String): Pair<Boolean, String> {
+        return runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            when (direction) {
+                "up" -> {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+                    Pair(true, "Volume increased.")
+                }
+                "down" -> {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
+                    Pair(true, "Volume lowered.")
+                }
+                "mute" -> {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                    Pair(true, "Audio mute toggled.")
+                }
+                else -> Pair(true, "Volume unchanged.")
+            }
+        }.getOrElse { Pair(false, "Volume control error: ${it.message}") }
+    }
+
     internal fun launchAppDirect(context: Context, pkg: String, appLabel: String): Pair<Boolean, String> {
         val pm = context.packageManager
+        val qLow = appLabel.ifBlank { pkg }.lowercase(Locale.ROOT)
+        if (qLow == "camera" || pkg == "com.android.camera2") {
+            return openSystemCamera(context, selfie = false)
+        }
         var launchIntent = if (pkg.contains('.')) pm.getLaunchIntentForPackage(pkg) else null
         if (launchIntent == null) {
             val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val q = appLabel.ifBlank { pkg }.lowercase(Locale.ROOT)
             val synonymPool = when {
-                q.contains("gallery") || q.contains("photo") -> listOf("gallery", "photos", "media", q)
-                q.contains("music") || q.contains("song") -> listOf("spotify", "music", "yt music", q)
-                q.contains("browser") -> listOf("chrome", "browser", "internet", q)
-                q.contains("video editor") || q.contains("edit") -> listOf("capcut", "vn", "inshot", q)
-                else -> listOf(q)
+                qLow.contains("gallery") || qLow.contains("photo") -> listOf("gallery", "photos", "media", qLow)
+                qLow.contains("music") || qLow.contains("song") -> listOf("spotify", "music", "yt music", qLow)
+                qLow.contains("browser") -> listOf("chrome", "browser", "internet", qLow)
+                qLow.contains("video editor") || qLow.contains("edit") -> listOf("capcut", "vn", "inshot", qLow)
+                else -> listOf(qLow)
             }
             val resolved = pm.queryIntentActivities(mainIntent, 0).firstOrNull { ri ->
                 val lbl = ri.loadLabel(pm)?.toString()?.lowercase(Locale.ROOT) ?: ""
@@ -370,7 +428,75 @@ object JarvisLocalEngine {
             }
         }
 
-        // 6. Immediate live screen navigation, typing, tapping & launch ANY app on THIS phone
+        // 6. Camera capture, Hardware Flashlight / Volume / Screenshot, YouTube/Google deep search, & live screen control
+        if (listOf("pic click", "photo click", "click photo", "click pic", "take photo", "take a photo", "take picture", "photo khicho", "pic lo", "selfie lo", "selfie click").any { cleaned.contains(it) }) {
+            val isSelfie = cleaned.contains("selfie")
+            val activePkg = JarvisAccessibilityService.instance?.getActivePackageName()?.lowercase(Locale.ROOT).orEmpty()
+            val cameraAlreadyOpen = activePkg.contains("camera")
+            val stepList = mutableListOf<JSONObject>()
+            if (!cameraAlreadyOpen) {
+                stepList.add(step("open_camera", mapOf("selfie" to isSelfie)))
+                stepList.add(step("wait_ms", mapOf("ms" to 2000)))
+            }
+            stepList.add(step("tap_shutter", emptyMap()))
+            val p = makePlan(
+                "click_photo", "Camera", "", "Capture Photo",
+                if (isSelfie) "Open selfie camera & click photo" else "Open camera & click photo",
+                "Shutter", "", false, stepList,
+            )
+            return JSONObject().apply {
+                put("reply", if (cameraAlreadyOpen) "Clicking photo now." else "Opening camera and clicking your photo.")
+                put("plan", p)
+                put("execute_now", true)
+            }
+        }
+
+        if (listOf("torch on", "flashlight on", "torch jalao", "flashlight jalao", "flash on", "light on").any { cleaned.contains(it) }) {
+            val p = makePlan("hardware_torch", "Flashlight", "", "Torch ON", "Enable camera torch", "ON", "", false, listOf(step("hardware_torch", mapOf("on" to true))))
+            return JSONObject().apply { put("reply", "Flashlight ON."); put("plan", p); put("execute_now", true) }
+        }
+        if (listOf("torch off", "flashlight off", "torch band", "flashlight band", "flash off").any { cleaned.contains(it) }) {
+            val p = makePlan("hardware_torch", "Flashlight", "", "Torch OFF", "Disable camera torch", "OFF", "", false, listOf(step("hardware_torch", mapOf("on" to false))))
+            return JSONObject().apply { put("reply", "Flashlight OFF."); put("plan", p); put("execute_now", true) }
+        }
+        if (listOf("volume up", "volume badhao", "awaaz badhao", "sound up", "increase volume").any { cleaned.contains(it) }) {
+            val p = makePlan("hardware_volume", "Volume", "", "Volume Up", "Increase volume", "up", "", false, listOf(step("hardware_volume", mapOf("dir" to "up"))))
+            return JSONObject().apply { put("reply", "Volume increased."); put("plan", p); put("execute_now", true) }
+        }
+        if (listOf("volume down", "volume kam", "awaaz kam", "sound down", "decrease volume").any { cleaned.contains(it) }) {
+            val p = makePlan("hardware_volume", "Volume", "", "Volume Down", "Decrease volume", "down", "", false, listOf(step("hardware_volume", mapOf("dir" to "down"))))
+            return JSONObject().apply { put("reply", "Volume lowered."); put("plan", p); put("execute_now", true) }
+        }
+        if (cleaned in listOf("mute", "mute karo", "unmute", "sound band karo")) {
+            val p = makePlan("hardware_volume", "Volume", "", "Toggle Mute", "Mute toggle", "mute", "", false, listOf(step("hardware_volume", mapOf("dir" to "mute"))))
+            return JSONObject().apply { put("reply", "Audio mute toggled."); put("plan", p); put("execute_now", true) }
+        }
+        if (listOf("screenshot lo", "take screenshot", "capture screen", "screenshot").any { cleaned.contains(it) }) {
+            val p = makePlan("screenshot", "Android UI", "", "Screenshot", "Take phone screenshot", "", "", false, listOf(step("global_action", mapOf("name" to "screenshot"))))
+            return JSONObject().apply { put("reply", "Taking screenshot."); put("plan", p); put("execute_now", true) }
+        }
+
+        val ytSearch = Regex("^(?:youtube|yt)\\s+(?:par|pe|pr|me)?\\s*(.+?)\\s+(?:chalao|play\\s*karo|search\\s*karo|lagao|open\\s*karo)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+            ?: Regex("^(?:play|search)\\s+(.+?)\\s+on\\s+youtube$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+        if (ytSearch != null) {
+            val q = ytSearch.groupValues[1].trim(' ', '\'', '"')
+            val url = "https://www.youtube.com/results?search_query=${java.net.URLEncoder.encode(q, "UTF-8")}"
+            val p = makePlan("open_url", "YouTube", "com.google.android.youtube", "YouTube Search", "Search YouTube: $q", url, "", false, listOf(step("open_url", mapOf("url" to url))))
+            return JSONObject().apply { put("reply", "Searching $q on YouTube."); put("plan", p); put("execute_now", true) }
+        }
+
+        val gSearch = Regex("^google\\s+(?:par|pe|pr|me)?\\s*(?:search\\s*(?:karo|krdo)?\\s*)?(.+)$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+            ?: Regex("^search\\s+(?:google\\s+(?:for\\s+)?)?(.+?)\\s+on\\s+google$", RegexOption.IGNORE_CASE).find(cleanedOrig)
+        if (gSearch != null) {
+            val q = gSearch.groupValues[1].trim(' ', '\'', '"')
+            if (q.isNotEmpty() && !q.equals("open", ignoreCase = true)) {
+                val url = "https://www.google.com/search?q=${java.net.URLEncoder.encode(q, "UTF-8")}"
+                val p = makePlan("open_url", "Chrome", "com.android.chrome", "Google Search", "Search Google: $q", url, "", false, listOf(step("open_url", mapOf("url" to url))))
+                return JSONObject().apply { put("reply", "Searching Google for $q."); put("plan", p); put("execute_now", true) }
+            }
+        }
+
+        // Immediate live screen navigation, typing, tapping & launch ANY app on THIS phone
         if (cleaned.contains("scroll down") || cleaned.contains("neeche scroll") || cleaned.contains("niche scroll") || cleaned.contains("neeche karo") || cleaned.contains("niche karo") || cleaned.contains("swipe up")) {
             val p = makePlan("scroll_down", "Android UI", "", "Scroll Down", "Scroll down", "", "", false, listOf(step("scroll", mapOf("direction" to "down"))))
             return JSONObject().apply { put("reply", "Scrolling down."); put("plan", p); put("execute_now", true) }
@@ -503,6 +629,54 @@ object JarvisLocalEngine {
                 put("message", msg)
             }
         }
+        if (actionType == "hardware_torch") {
+            val turnOn = plan.optJSONArray("steps")?.optJSONObject(0)?.optJSONObject("params")?.optBoolean("on", true) ?: true
+            val (ok, msg) = toggleTorch(context, turnOn)
+            return JSONObject().apply { put("ok", ok); put("message", msg) }
+        }
+        if (actionType == "hardware_volume") {
+            val dir = plan.optJSONArray("steps")?.optJSONObject(0)?.optJSONObject("params")?.optString("dir", "up") ?: "up"
+            val (ok, msg) = adjustPhoneVolume(context, dir)
+            return JSONObject().apply { put("ok", ok); put("message", msg) }
+        }
+        if (actionType == "open_url") {
+            val url = plan.optJSONArray("steps")?.optJSONObject(0)?.optJSONObject("params")?.optString("url", "") ?: ""
+            val ok = runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            }.getOrDefault(false)
+            return JSONObject().apply { put("ok", ok); put("message", if (ok) "Opened $url" else "Failed to open URL") }
+        }
+
+        // For Camera Photo Capture: handle opening camera natively first even before Accessibility takes over for shutter tap
+        if (actionType == "click_photo") {
+            val steps = plan.optJSONArray("steps") ?: JSONArray()
+            val cleanedSteps = JSONArray()
+            var waitFirst = 0L
+            for (i in 0 until steps.length()) {
+                val st = steps.getJSONObject(i)
+                when (st.optString("op")) {
+                    "open_camera" -> {
+                        val isSelfie = st.optJSONObject("params")?.optBoolean("selfie", false) ?: false
+                        val (camOk, camMsg) = openSystemCamera(context, isSelfie)
+                        if (!camOk) return JSONObject().apply { put("ok", false); put("message", camMsg) }
+                    }
+                    "wait_ms" -> waitFirst = st.optJSONObject("params")?.optLong("ms", 1800L) ?: 1800L
+                    else -> cleanedSteps.put(st)
+                }
+            }
+            if (waitFirst > 0L) runCatching { Thread.sleep(waitFirst) }
+            val acc = JarvisAccessibilityService.instance
+                ?: return JSONObject().apply {
+                    put("ok", true)
+                    put("message", "Camera opened! Enable Accessibility in SETTINGS so JARVIS can auto-tap Shutter for you.")
+                }
+            val subPlan = JSONObject(plan.toString()).put("steps", cleanedSteps)
+            val res = acc.executePlan(subPlan)
+            plan.put("status", if (res.optBoolean("ok")) "executed" else "failed")
+            return res
+        }
+
         val acc = JarvisAccessibilityService.instance
             ?: return JSONObject().apply {
                 put("ok", false)
@@ -513,6 +687,215 @@ object JarvisLocalEngine {
         plan.put("status", if (res.optBoolean("ok")) "executed" else "failed")
         synchronized(recentActions) { recentActions.add(0, plan) }
         return res
+    }
+
+    fun isLiveAutonomousGoal(rawText: String): Boolean {
+        val low = rawText.lowercase(Locale.ROOT)
+        if ((low.contains("capcut") && (low.contains("edit") || low.contains("samne") || low.contains("video"))) ||
+            (low.contains("samne") && low.contains("edit")) ||
+            low.contains("live edit")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    fun runLiveGoalAgent(
+        context: Context,
+        goal: String,
+        onProgress: (String) -> Unit,
+    ): String {
+        val goalLow = goal.lowercase(Locale.ROOT)
+        val isCapCutEdit = goalLow.contains("capcut") || goalLow.contains("video edit") || goalLow.contains("samne")
+        val prefs = context.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+        val host = prefs.getString("server_host", "")?.trim().orEmpty()
+        val port = prefs.getInt("http_port", 8765)
+        val token = prefs.getString("token", "")?.trim().orEmpty()
+        val gemKey = prefs.getString("device_gemini_key", "")?.trim().orEmpty()
+
+        val history = mutableListOf<String>()
+
+        // Always open target app cleanly first in front of user
+        if (isCapCutEdit) {
+            onProgress("Step 1: Opening CapCut in front of you...")
+            val (okOpen, openMsg) = launchAppDirect(context, "com.lemon.lvoverseas", "CapCut")
+            if (!okOpen) return openMsg
+            history.add("Opened CapCut")
+            runCatching { Thread.sleep(2200L) }
+        }
+
+        val acc = JarvisAccessibilityService.instance
+        if (acc == null) {
+            return if (isCapCutEdit) {
+                "CapCut opened! Turn ON Accessibility in JARVIS Settings so I can tap New Project, select video, Split, Captions, and Edit right in front of you."
+            } else {
+                "Accessibility permission is OFF. Turn ON Accessibility in JARVIS Settings for live step-by-step control."
+            }
+        }
+
+        var pickedMediaOnce = false
+        var appliedFilterOnce = false
+        var finalSummary = "Live editing active in front of you, Sir."
+
+        for (stepIdx in 0 until 7) {
+            val activePkg = acc.getActivePackageName()
+            val nodes = acc.dumpInteractiveNodes()
+            latestNodes = nodes
+
+            var decided: JSONObject? = null
+
+            // Prefer Multimodal Vision planner when PC Server or On-Device Gemini Key is configured
+            if ((host.isNotEmpty() && token.isNotEmpty()) || gemKey.isNotEmpty()) {
+                var imgB64: String? = null
+                val latch = java.util.concurrent.CountDownLatch(1)
+                acc.captureScreenBase64 { b64 ->
+                    imgB64 = b64
+                    latch.countDown()
+                }
+                runCatching { latch.await(2200L, TimeUnit.MILLISECONDS) }
+
+                if (host.isNotEmpty() && token.isNotEmpty()) {
+                    decided = runCatching {
+                        val payload = JSONObject().apply {
+                            put("goal", goal)
+                            put("step_index", stepIdx)
+                            put("history", JSONArray(history))
+                            put("image_b64", imgB64 ?: "")
+                            put("active_app", activePkg)
+                            put("nodes", nodes)
+                        }
+                        val req = Request.Builder()
+                            .url("http://$host:$port/api/agent/next_step")
+                            .addHeader("Authorization", "Bearer $token")
+                            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                            .build()
+                        httpClient.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) JSONObject(resp.body?.string() ?: "{}") else null
+                        }
+                    }.getOrNull()
+                }
+                if (decided == null && gemKey.isNotEmpty()) {
+                    decided = decideStepWithDeviceGemini(gemKey, goal, stepIdx, history, imgB64, activePkg, nodes)
+                }
+            }
+
+            // Deterministic offline CapCut live choreographer if no Vision planner responded
+            if (decided == null && isCapCutEdit) {
+                val labels = (0 until nodes.length()).mapNotNull {
+                    nodes.optJSONObject(it)?.optString("label", "")?.trim()?.takeIf { l -> l.isNotEmpty() }
+                }
+                val hasLabel = { q: String -> labels.any { it.equals(q, ignoreCase = true) || it.contains(q, ignoreCase = true) } }
+                decided = when {
+                    hasLabel("New project") -> JSONObject().put("op", "tap_label").put("target", "New project").put("say", "Tapping New project in CapCut...")
+                    hasLabel("Videos") && !pickedMediaOnce -> {
+                        pickedMediaOnce = true
+                        JSONObject().put("op", "tap_first_media").put("say", "Selecting top video clip from gallery...")
+                    }
+                    hasLabel("Add (1)") -> JSONObject().put("op", "tap_label").put("target", "Add (1)").put("say", "Adding clip to CapCut timeline...")
+                    hasLabel("Add") && pickedMediaOnce -> JSONObject().put("op", "tap_label").put("target", "Add").put("say", "Loading clip into CapCut timeline...")
+                    hasLabel("Split") && !appliedFilterOnce -> {
+                        appliedFilterOnce = true
+                        JSONObject().put("op", "tap_label").put("target", "Filters").put("say", "Clip loaded! Opening Filters right in front of you...")
+                    }
+                    else -> JSONObject().put("op", "done").put("say", "CapCut timeline is ready in front of you! Tell me 'Split', 'Auto captions', 'Filters', 'Adjust', or 'Export'.")
+                }
+            }
+
+            if (decided == null) break
+            val op = decided.optString("op", "done")
+            val say = decided.optString("say", "").trim()
+            if (say.isNotEmpty()) {
+                onProgress(say)
+                finalSummary = say
+            }
+            if (op == "done") {
+                return finalSummary
+            }
+
+            val stepObj = when (op) {
+                "launch_app" -> {
+                    val appName = decided.optString("app", "CapCut")
+                    val (l, p) = resolvePackageOnDevice(context, appName)
+                    launchAppDirect(context, p, l)
+                    history.add("Launched $l")
+                    runCatching { Thread.sleep(1700L) }
+                    continue
+                }
+                "tap_label" -> step("find_click", mapOf("queries" to listOf(decided.optString("target")), "partial" to true))
+                "tap_xy" -> step("tap_xy", mapOf("x" to decided.optInt("x", 0), "y" to decided.optInt("y", 0)))
+                "tap_first_media" -> step("tap_first_media", emptyMap())
+                "tap_shutter" -> step("tap_shutter", emptyMap())
+                "type_text" -> step("find_input", mapOf("queries" to listOf("Message", "Type a message", "Search", "Text"), "text" to decided.optString("text"), "fallback_any_editable" to true))
+                "scroll" -> step("scroll", mapOf("direction" to decided.optString("direction", "down")))
+                "wait_ms" -> step("wait_ms", mapOf("ms" to decided.optLong("ms", 1000L)))
+                else -> {
+                    return finalSummary
+                }
+            }
+            val res = acc.executePlan(JSONObject().put("steps", JSONArray().put(stepObj)))
+            history.add("$op(${decided.optString("target", "")}) -> ${res.optBoolean("ok")}")
+            runCatching { Thread.sleep(1150L) }
+        }
+        return finalSummary
+    }
+
+    private fun decideStepWithDeviceGemini(
+        key: String,
+        goal: String,
+        stepIdx: Int,
+        history: List<String>,
+        imgB64: String?,
+        activePkg: String,
+        nodes: JSONArray,
+    ): JSONObject? {
+        val compactNodes = JSONArray()
+        for (i in 0 until minOf(nodes.length(), 40)) {
+            val n = nodes.optJSONObject(i) ?: continue
+            val lbl = n.optString("label", "").trim()
+            if (lbl.isNotEmpty() || n.optBoolean("clickable") || n.optBoolean("editable")) {
+                compactNodes.put(JSONObject().apply {
+                    put("label", lbl.take(55))
+                    put("clickable", n.optBoolean("clickable"))
+                    put("editable", n.optBoolean("editable"))
+                    put("cx", n.optInt("cx"))
+                    put("cy", n.optInt("cy"))
+                })
+            }
+        }
+        val prompt = "You are JARVIS Autonomous Android Agent executing a user's request step-by-step live in front of them.\n" +
+            "Goal: $goal\nStep: $stepIdx\nActive Package: $activePkg\nPrevious: ${history.joinToString("; ").ifEmpty { "None" }}\n" +
+            "Visible Nodes: $compactNodes\n\n" +
+            "Reply ONLY with valid JSON for the SINGLE next action:\n" +
+            "Allowed `op`: \"launch_app\"(app), \"tap_label\"(target), \"tap_xy\"(x,y), \"tap_first_media\", \"tap_shutter\", \"type_text\"(text), \"scroll\"(direction=down|up|left|right), \"wait_ms\"(ms), \"done\".\n" +
+            "Schema: {\"op\":\"...\",\"target\":\"\",\"text\":\"\",\"app\":\"\",\"direction\":\"\",\"x\":0,\"y\":0,\"ms\":900,\"say\":\"brief status\"}"
+
+        val parts = JSONArray().put(JSONObject().put("text", prompt))
+        if (!imgB64.isNullOrBlank()) {
+            parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", imgB64)))
+        }
+        val body = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+            put("generationConfig", JSONObject().apply {
+                put("temperature", 0.2)
+                put("maxOutputTokens", 240)
+            })
+        }
+        val req = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=$key")
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        return runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null else {
+                    val raw = JSONObject(resp.body?.string() ?: "{}")
+                        .optJSONArray("candidates")?.optJSONObject(0)
+                        ?.optJSONObject("content")?.optJSONArray("parts")
+                        ?.optJSONObject(0)?.optString("text", "")?.trim().orEmpty()
+                    val cleaned = raw.trim('`').removePrefix("json").trim()
+                    JSONObject(cleaned)
+                }
+            }
+        }.getOrNull()
     }
 
     fun analyzeLiveScreen(context: Context, question: String, allowScreenshot: Boolean = true): JSONObject {
@@ -604,7 +987,7 @@ object JarvisLocalEngine {
                 })
             }
             val req = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=$key")
+                .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=$key")
                 .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
                 .build()
             val gemParsed = runCatching {
@@ -729,7 +1112,7 @@ object JarvisLocalEngine {
         if (key.isEmpty()) {
             return "Standalone Phone Mode active. Try WhatsApp/Instagram/LinkedIn/App commands directly, or add your own Gemini API key in SETTINGS for full conversational AI."
         }
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=$key"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=$key"
         val sys = "You are J.A.R.V.I.S Phone Agent. Reply calmly, wittily, and concisely in 1-2 sentences like Tony Stark's JARVIS in the same language (English, Hindi, or Hinglish)."
         val bodyJson = JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().apply {
@@ -794,7 +1177,7 @@ object JarvisLocalEngine {
                 put("standalone", true)
                 put("combat_core", combatCore)
                 put("ai_provider", if (hasGemKey) "gemini" else "on-device")
-                put("ai_model", if (hasGemKey) "gemini-2.5-flash-lite" else "local-router")
+                put("ai_model", if (hasGemKey) "gemini-3.1-flash-lite" else "local-router")
                 put("has_device_gemini_key", hasGemKey)
                 put("accessibility_enabled", accOn)
                 put("pending_actions", pendingArr)
@@ -923,7 +1306,54 @@ object JarvisLocalEngine {
                     }
                 }
 
-                val routed = parseLocalRoute(context, text)
+                // Autonomous live multi-step editing/task execution right in front of user
+                if (isLiveAutonomousGoal(text)) {
+                    val msg = runLiveGoalAgent(context, text) {}
+                    return JSONObject().apply {
+                        put("provider", "local-agent")
+                        put("reply", msg)
+                        put("pending_actions", JSONArray())
+                        put("await_voice_confirm", false)
+                        put("executed", true)
+                    }.toString()
+                }
+
+                // Compound commands ("WhatsApp kholo aur scroll down karo", "Camera open karke pic click karo", etc.)
+                val compoundSep = Regex("\\s+(?:aur\\s+phir|uske\\s+baad|and\\s+then|aur|phir|then)\\s+|\\s+(?:khol\\s*ke|kholke|open\\s*karke|open\\s*krke|karke|krke)\\s+", RegexOption.IGNORE_CASE)
+                val routedSingle = parseLocalRoute(context, text)
+                if (routedSingle == null && compoundSep.containsMatchIn(text)) {
+                    val segs = text.split(compoundSep).map { it.trim() }.filter { it.isNotEmpty() }
+                    if (segs.size >= 2) {
+                        val firstCmd = if (Regex("(?:khol\\s*ke|kholke|open\\s*karke|open\\s*krke)", RegexOption.IGNORE_CASE).containsMatchIn(text) &&
+                            !segs[0].lowercase(Locale.ROOT).contains("open") &&
+                            !segs[0].lowercase(Locale.ROOT).contains("khol")
+                        ) {
+                            "open ${segs[0]}"
+                        } else {
+                            segs[0]
+                        }
+                        val subReplies = mutableListOf<String>()
+                        var anyExec = false
+                        val firstRes = JSONObject(handleLocalApi(context, "/api/chat", JSONObject().put("text", firstCmd).toString()))
+                        subReplies.add(firstRes.optString("reply"))
+                        anyExec = anyExec || firstRes.optBoolean("executed", false)
+                        if (firstRes.optJSONArray("pending_actions")?.length() ?: 0 == 0) {
+                            runCatching { Thread.sleep(1700L) }
+                            val secondRes = JSONObject(handleLocalApi(context, "/api/chat", JSONObject().put("text", segs.drop(1).joinToString(" ")).toString()))
+                            subReplies.add(secondRes.optString("reply"))
+                            anyExec = anyExec || secondRes.optBoolean("executed", false)
+                        }
+                        return JSONObject().apply {
+                            put("provider", "local-phone")
+                            put("reply", subReplies.filter { it.isNotBlank() }.joinToString(" "))
+                            put("pending_actions", JSONArray())
+                            put("await_voice_confirm", false)
+                            put("executed", anyExec)
+                        }.toString()
+                    }
+                }
+
+                val routed = routedSingle
                 if (routed != null) {
                     val plan = routed.getJSONObject("plan")
                     if (plan.optBoolean("requires_confirmation", false)) {
@@ -952,6 +1382,18 @@ object JarvisLocalEngine {
                 val universalRes = tryUniversalScreenAction(context, text)
                 if (universalRes != null) {
                     return universalRes.toString()
+                }
+
+                // Open-ended fallback: if Accessibility + Gemini key exist and prompt looks like an app UI task, try multi-step Vision agent
+                if (JarvisAccessibilityService.instance != null && hasGemKey && Regex("\\b(?:karo|krdo|click|tap|edit|open|send|post|search|play|lagao|banao|dikhao|chala)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
+                    val goalMsg = runLiveGoalAgent(context, text) {}
+                    return JSONObject().apply {
+                        put("provider", "local-agent")
+                        put("reply", goalMsg)
+                        put("pending_actions", JSONArray())
+                        put("await_voice_confirm", false)
+                        put("executed", true)
+                    }.toString()
                 }
 
                 val aiReply = askDeviceGemini(context, text)

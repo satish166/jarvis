@@ -734,7 +734,19 @@
     addChatMessage('user', text);
     state.coreState = 'THINKING';
 
-    const mightSwitchApp = /\b(?:open|launch|start|kholo|khol|chalao|chalu|whatsapp|instagram|insta|capcut|youtube|linkedin|chrome|spotify|gmail|snapchat|telegram|gallery|photos)\b/i.test(text);
+    const isLiveEditGoal = (/\bcapcut\b/i.test(text) && /\b(?:edit|samne|video|banao)\b/i.test(text))
+      || (/\bsamne\b/i.test(text) && /\bedit\b/i.test(text));
+    if (isLiveEditGoal && isNativeApk() && typeof window.JarvisAndroid.startLiveGoal === 'function') {
+      const okGoal = window.JarvisAndroid.startLiveGoal(text);
+      if (okGoal) {
+        state.liveSession = true;
+        applyNativeStatus({ bubble_running: true, screen_share: true });
+        addChatMessage('assistant', 'Opening CapCut in front of you & executing edit steps live with Floating Orb!', 'LIVE AGENT');
+        return;
+      }
+    }
+
+    const mightSwitchApp = /\b(?:open|launch|start|kholo|khol|chalao|chalu|whatsapp|instagram|insta|capcut|youtube|linkedin|chrome|spotify|gmail|snapchat|telegram|gallery|photos|camera|pic|photo|selfie)\b/i.test(text);
     if ((fromVoice || state.liveSession) && mightSwitchApp && isNativeApk() && typeof window.JarvisAndroid.ensureLiveOverlayHandoff === 'function') {
       const handedOff = window.JarvisAndroid.ensureLiveOverlayHandoff();
       if (handedOff) applyNativeStatus({ bubble_running: true });
@@ -973,6 +985,24 @@
     const res = await api('/api/app/launch', 'POST', { app: 'CapCut' });
     addChatMessage('assistant', res.message || 'Opening CapCut', 'CAPCUT');
   });
+
+  const ccLiveEditBtn = qs('#cc-live-edit-btn');
+  if (ccLiveEditBtn) {
+    ccLiveEditBtn.addEventListener('click', () => {
+      if (isNativeApk() && typeof window.JarvisAndroid.startLiveGoal === 'function') {
+        const started = window.JarvisAndroid.startLiveGoal('Mere samne CapCut khol ke video edit karo');
+        if (started) {
+          applyNativeStatus({ bubble_running: true, screen_share: true });
+        }
+      } else {
+        addChatMessage(
+          'assistant',
+          'Install the Android APK (SETTINGS -> Install APK) so JARVIS can open CapCut directly on your phone and tap New Project / select clip / apply edits live in front of you!',
+          'APK FEATURE'
+        );
+      }
+    });
+  }
 
   /* ---------------- 8. WebSocket & Bootstrap ---------------- */
   function connectWebSocket() {

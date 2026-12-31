@@ -563,11 +563,14 @@ def test_hinglish_live_voice_continuity_app_open_typing_and_no_apps_tab():
     assert 'id="target-video-input" type="file" accept="video/*" multiple' in html
 
 
-def test_multi_clip_ranking_crop_export_and_screen_share_analyze(tmp_path: Path):
+def test_multi_clip_ranking_crop_export_and_screen_share_analyze(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import av
     import cv2
     import numpy as np
     from mobile.video_studio import render_matched_edit_multi
+
+    # Exercise deterministic local screen-tree & CapCut choreographer paths without live external HTTP dependency
+    monkeypatch.setattr("mobile.server.has_gemini_api_key", lambda: False)
 
     def _make_varied_clip(path: Path, sharp: bool, motion: bool, frames: int = 24) -> None:
         with av.open(str(path), mode="w") as container:
@@ -643,5 +646,36 @@ def test_multi_clip_ranking_crop_export_and_screen_share_analyze(tmp_path: Path)
         assert code == 200 and share_res["ok"] is True
         assert "Split" in share_res["suggestion"]
         assert share_res["next_command"] == "tap Split"
+
+        # Autonomous live agent /api/agent/next_step for CapCut step-by-step live editing
+        unauth_ag, _ = _http_json(f"{base_url}/api/agent/next_step", method="POST", body={"goal": "edit"})
+        assert unauth_ag == 401
+
+        c_ag0, ag0 = _http_json(
+            f"{base_url}/api/agent/next_step",
+            method="POST",
+            body={"goal": "Mere samne CapCut khol ke video edit karo", "step_index": 0, "active_app": "com.jarvis.mobile", "nodes": []},
+            token=server.credentials.token,
+        )
+        assert c_ag0 == 200 and ag0["op"] == "launch_app" and ag0["app"] == "CapCut"
+
+        c_ag1, ag1 = _http_json(
+            f"{base_url}/api/agent/next_step",
+            method="POST",
+            body={"goal": "Edit in CapCut", "step_index": 1, "active_app": "com.lemon.lvoverseas", "nodes": [{"label": "New project"}]},
+            token=server.credentials.token,
+        )
+        assert c_ag1 == 200 and ag1["op"] == "tap_label" and ag1["target"] == "New project"
     finally:
         server.stop()
+
+    # Camera pic click & screenshot mobile commands
+    r_cam = parse_mobile_command("Camera open karke pic click karo")
+    assert r_cam.handled and r_cam.plan is not None and r_cam.plan.action_type == "click_photo"
+    assert [s.op for s in r_cam.plan.steps] == ["deep_link", "wait_ms", "tap_shutter"]
+
+    r_ss = parse_mobile_command("Screenshot lo")
+    assert r_ss.handled and r_ss.plan is not None and r_ss.plan.steps[0].params["name"] == "screenshot"
+
+    html = (Path(__file__).resolve().parent.parent / "mobile" / "webapp" / "index.html").read_text(encoding="utf-8")
+    assert 'id="cc-live-edit-btn"' in html

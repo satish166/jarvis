@@ -61,8 +61,10 @@ class JarvisFloatingLiveService : Service() {
         const val ACTION_STOP = "com.jarvis.mobile.LIVE_BUBBLE_STOP"
         const val ACTION_START_LIVE = "com.jarvis.mobile.LIVE_BUBBLE_START_LIVE"
         const val ACTION_TOGGLE_SCREEN_SHARE = "com.jarvis.mobile.LIVE_BUBBLE_SCREEN_SHARE"
+        const val ACTION_RUN_GOAL = "com.jarvis.mobile.LIVE_BUBBLE_RUN_GOAL"
         const val EXTRA_AUTO_LISTEN = "auto_listen"
         const val EXTRA_SCREEN_SHARE = "screen_share"
+        const val EXTRA_GOAL = "goal"
 
         @Volatile
         var isRunning: Boolean = false
@@ -153,6 +155,19 @@ class JarvisFloatingLiveService : Service() {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
+        }
+        val goalStr = intent?.getStringExtra(EXTRA_GOAL)?.trim().orEmpty()
+        if (intent?.action == ACTION_RUN_GOAL && goalStr.isNotEmpty()) {
+            setScreenShareMode(true)
+            setCardOpen(true)
+            continuousMode = true
+            ioExecutor.execute {
+                val summary = JarvisLocalEngine.runLiveGoalAgent(this, goalStr) { stepMsg ->
+                    setOrbUiState("THINKING", stepMsg)
+                }
+                mainHandler.post { speak(summary) }
+            }
+            return START_STICKY
         }
         val reqScreen = intent?.getBooleanExtra(EXTRA_SCREEN_SHARE, false) == true
         if (intent?.action == ACTION_TOGGLE_SCREEN_SHARE || reqScreen) {
@@ -680,7 +695,11 @@ class JarvisFloatingLiveService : Service() {
     private fun handleVoiceCommand(spoken: String) {
         setOrbUiState("THINKING", "You: \"$spoken\"")
         ioExecutor.execute {
-            val q = if (screenShareEnabled && (spoken.lowercase(Locale.ROOT).contains("suggest") || spoken.lowercase(Locale.ROOT).contains("kya"))) {
+            val q = if (JarvisLocalEngine.isLiveAutonomousGoal(spoken)) {
+                JarvisLocalEngine.runLiveGoalAgent(this, spoken) { stepMsg ->
+                    setOrbUiState("THINKING", stepMsg)
+                }
+            } else if (screenShareEnabled && (spoken.lowercase(Locale.ROOT).contains("suggest") || spoken.lowercase(Locale.ROOT).contains("kya"))) {
                 JarvisLocalEngine.analyzeLiveScreen(this, spoken, allowScreenshot = true).optString("suggestion")
             } else {
                 executeCommandAcrossBridgeOrDevice(spoken)
@@ -703,7 +722,7 @@ class JarvisFloatingLiveService : Service() {
         )
         val localObj = runCatching { JSONObject(localRaw) }.getOrNull()
         val provider = localObj?.optString("provider", "") ?: ""
-        if (provider in listOf("local-phone", "local-confirm", "local-cancel", "gemini-vision", "screen-tree")) {
+        if (provider in listOf("local-phone", "local-confirm", "local-cancel", "local-agent", "gemini-vision", "screen-tree")) {
             return localObj?.optString("reply", "Done.") ?: "Done."
         }
 

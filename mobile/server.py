@@ -762,7 +762,7 @@ class JarvisMobileServer:
             payload = json.dumps({"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.3, "maxOutputTokens": 260}}).encode("utf-8")
             try:
                 req = urllib.request.Request(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key={urllib.parse.quote(api_key)}",
+                    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={urllib.parse.quote(api_key)}",
                     data=payload,
                     headers={"Content-Type": "application/json"},
                     method="POST",
@@ -797,6 +797,85 @@ class JarvisMobileServer:
             "suggestion": "Screen Share ready. Open any app on your phone (or grant Display/Accessibility) and ask me 'Aage kya karu?'.",
             "next_command": "Read screen",
         }
+
+    def decide_next_agent_step(
+        self,
+        goal: str,
+        step_index: int = 0,
+        history: list[str] | None = None,
+        image_b64: str = "",
+        active_app: str = "",
+        nodes: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Multimodal UI agent planner returning one next Android Accessibility action for ANY app."""
+        node_summary: list[dict[str, Any]] = []
+        for n in (nodes or [])[:45]:
+            lbl = str(n.get("label") or n.get("text") or n.get("content_desc") or "").strip()
+            if lbl or n.get("clickable") or n.get("editable"):
+                node_summary.append({
+                    "label": lbl[:60],
+                    "clickable": bool(n.get("clickable")),
+                    "editable": bool(n.get("editable")),
+                    "cx": int(n.get("cx", 0)),
+                    "cy": int(n.get("cy", 0)),
+                })
+
+        hist_txt = "\n".join(history or []) or "None yet"
+        prompt = (
+            "You are JARVIS Autonomous Android UI Agent controlling the user's phone live in front of them.\n"
+            f"User goal: {goal}\n"
+            f"Current step index: {step_index}\n"
+            f"Active Android package: {active_app or 'Unknown'}\n"
+            f"Previous steps:\n{hist_txt}\n"
+            f"Visible interactive nodes JSON:\n{json.dumps(node_summary, ensure_ascii=False)}\n\n"
+            "Return ONLY one valid JSON object deciding the single best NEXT action:\n"
+            "Allowed `op` values:\n"
+            "- \"launch_app\" (set `app` to app name like CapCut, WhatsApp, Camera)\n"
+            "- \"tap_label\" (set `target` to exact visible button/node label)\n"
+            "- \"tap_xy\" (set integer `x`, `y` coordinates when icon has no text label)\n"
+            "- \"tap_first_media\" (select top video/photo clip in gallery grid)\n"
+            "- \"tap_shutter\" (click camera shutter button)\n"
+            "- \"type_text\" (set `text` to type into visible/focused input)\n"
+            "- \"scroll\" (set `direction` to down|up|left|right)\n"
+            "- \"wait_ms\" (set integer `ms` up to 2000)\n"
+            "- \"done\" (goal complete or hand off to user — explain briefly in `say`)\n\n"
+            "JSON schema: {\"op\": \"...\", \"target\": \"\", \"text\": \"\", \"app\": \"\", \"direction\": \"\", \"x\": 0, \"y\": 0, \"ms\": 800, \"say\": \"short progress phrase\"}"
+        )
+
+        if has_gemini_api_key():
+            api_key = get_gemini_api_key()
+            parts: list[dict[str, Any]] = [{"text": prompt}]
+            if image_b64 and len(image_b64) > 64:
+                clean_b64 = image_b64.split(",", 1)[-1].strip()
+                parts.append({"inline_data": {"mime_type": "image/jpeg", "data": clean_b64}})
+            payload = json.dumps({"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.2, "maxOutputTokens": 240}}).encode("utf-8")
+            try:
+                req = urllib.request.Request(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={urllib.parse.quote(api_key)}",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    raw_obj = json.loads(resp.read().decode("utf-8"))
+                txt = raw_obj["candidates"][0]["content"]["parts"][0]["text"].strip()
+                txt = txt.strip("`").replace("json\n", "", 1).strip()
+                act = json.loads(txt)
+                if isinstance(act, dict) and act.get("op"):
+                    act["ok"] = True
+                    return act
+            except Exception as exc:
+                logger.warning("Gemini live agent step fallback (%s)", exc)
+
+        # Deterministic smart fallback using visible labels
+        goal_low = goal.lower()
+        labels = [n["label"] for n in node_summary if n.get("label")]
+        if "capcut" in goal_low and "lvoverseas" not in active_app.lower() and step_index == 0:
+            return {"ok": True, "op": "launch_app", "app": "CapCut", "say": "Opening CapCut in front of you."}
+        for cand in ("New project", "Add (1)", "Add", "Split", "Filters", "Adjust", "Auto captions"):
+            if any(lbl.lower() == cand.lower() for lbl in labels):
+                return {"ok": True, "op": "tap_label", "target": cand, "say": f"Tapping {cand}."}
+        return {"ok": True, "op": "done", "say": "Ready on screen for your next instruction."}
 
     def lan_url(self) -> str:
         ip = detect_lan_ip()
@@ -1147,6 +1226,21 @@ class JarvisMobileServer:
                     try:
                         res = server_ref.analyze_screen_share(
                             question=str(body.get("question", "")),
+                            image_b64=str(body.get("image_b64", "")),
+                            active_app=str(body.get("active_app", "")),
+                            nodes=body.get("nodes") if isinstance(body.get("nodes"), list) else None,
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                    return
+
+                if path == "/api/agent/next_step":
+                    try:
+                        res = server_ref.decide_next_agent_step(
+                            goal=str(body.get("goal", "")),
+                            step_index=int(body.get("step_index", 0) or 0),
+                            history=body.get("history") if isinstance(body.get("history"), list) else [],
                             image_b64=str(body.get("image_b64", "")),
                             active_app=str(body.get("active_app", "")),
                             nodes=body.get("nodes") if isinstance(body.get("nodes"), list) else None,

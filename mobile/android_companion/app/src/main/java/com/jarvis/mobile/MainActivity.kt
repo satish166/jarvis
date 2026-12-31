@@ -53,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingWakeCommand: String? = null
     private var pendingWakeOnly: Boolean = false
     private var pendingLiveAfterOverlay: Boolean = false
+    private var pendingGoalAfterOverlay: String? = null
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private lateinit var fileChooserLauncher: ActivityResultLauncher<Intent>
 
@@ -187,7 +188,17 @@ class MainActivity : AppCompatActivity() {
         JarvisBridgeClient.notifyStatusChanged(this)
         if (pendingLiveAfterOverlay && (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this))) {
             pendingLiveAfterOverlay = false
-            JarvisFloatingLiveService.start(this, autoListen = true)
+            val g = pendingGoalAfterOverlay
+            pendingGoalAfterOverlay = null
+            if (!g.isNullOrBlank()) {
+                val gi = Intent(applicationContext, JarvisFloatingLiveService::class.java).apply {
+                    action = JarvisFloatingLiveService.ACTION_RUN_GOAL
+                    putExtra(JarvisFloatingLiveService.EXTRA_GOAL, g)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(gi) else startService(gi)
+            } else {
+                JarvisFloatingLiveService.start(this, autoListen = true)
+            }
         }
         pushNativeStatusToWeb()
     }
@@ -458,6 +469,34 @@ class MainActivity : AppCompatActivity() {
             mainHandler.post {
                 JarvisFloatingLiveService.start(this@MainActivity, autoListen = true)
                 mainHandler.postDelayed({ pushNativeStatusToWeb() }, 200L)
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun startLiveGoal(goal: String): Boolean {
+            val ovlOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this@MainActivity)
+            if (!ovlOk) {
+                pendingLiveAfterOverlay = true
+                pendingGoalAfterOverlay = goal
+                mainHandler.post {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Allow 'Display over other apps' -> JARVIS will open CapCut & execute live step-by-step!",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    openOverlayPermission()
+                }
+                return false
+            }
+            mainHandler.post {
+                if (!hasMicPermission()) ensureRuntimePermissions()
+                val intent = Intent(applicationContext, JarvisFloatingLiveService::class.java).apply {
+                    action = JarvisFloatingLiveService.ACTION_RUN_GOAL
+                    putExtra(JarvisFloatingLiveService.EXTRA_GOAL, goal)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
+                mainHandler.postDelayed({ pushNativeStatusToWeb() }, 250L)
             }
             return true
         }

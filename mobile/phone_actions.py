@@ -343,6 +343,16 @@ def plan_ui_navigation(action: str, detail: str = "") -> MobileActionPlan:
     elif clean_act == "read_screen":
         steps = [MobileActionStep("read_screen", {})]
         summary = "Inspect visible text and clickable buttons on active phone screen"
+    elif clean_act == "screenshot":
+        steps = [MobileActionStep("global_action", {"name": "screenshot"})]
+        summary = "Capture phone screenshot"
+    elif clean_act == "click_photo":
+        steps = [
+            MobileActionStep("deep_link", {"uri": "camera://still"}),
+            MobileActionStep("wait_ms", {"ms": 1800}),
+            MobileActionStep("tap_shutter", {}),
+        ]
+        summary = "Open phone camera and capture photo"
     elif clean_act == "tap":
         steps = [MobileActionStep("find_click", {"queries": [detail.strip()], "partial": True})]
         summary = f"Tap UI element matching '{detail.strip()}'"
@@ -618,6 +628,22 @@ def parse_mobile_command(raw_text: str) -> MobileRouteResult:
         if txt:
             return MobileRouteResult(handled=True, reply=f"Typed '{txt}' on phone.", plan=plan_ui_navigation("type", txt), execute_now=True)
 
+    # 7b. Camera photo capture & screenshot (must run BEFORE generic tap regex ending in 'click karo')
+    if any(k in cleaned for k in ("pic click", "photo click", "click photo", "click pic", "take photo", "take a photo", "take picture", "photo khicho", "selfie lo", "pic lo")):
+        return MobileRouteResult(
+            handled=True,
+            reply="Opening camera and clicking your photo.",
+            plan=plan_ui_navigation("click_photo"),
+            execute_now=True,
+        )
+    if any(k in cleaned for k in ("screenshot lo", "take screenshot", "capture screen")):
+        return MobileRouteResult(
+            handled=True,
+            reply="Taking screenshot on your phone.",
+            plan=plan_ui_navigation("screenshot"),
+            execute_now=True,
+        )
+
     m_tap = re.match(r"^(?:tap|click|press|dabao|select)\s+(?:on\s+)?(.+)$", cleaned, flags=re.I)
     if not m_tap:
         m_tap = re.match(r"^(.+?)\s+(?:par|pe|pr|ko)?\s*(?:tap\s*karo|click\s*karo|click\s*krdo|dabao|daba\s*do|select\s*karo)$", cleaned, flags=re.I)
@@ -626,7 +652,7 @@ def parse_mobile_command(raw_text: str) -> MobileRouteResult:
         if target:
             return MobileRouteResult(handled=True, reply=f"Tapping '{target}' on phone.", plan=plan_ui_navigation("tap", target), execute_now=True)
 
-    # 7b. Live CapCut editor UI control (for floating Live Bubble while CapCut is open)
+    # 7c. Live CapCut editor UI control (for floating Live Bubble while CapCut is open)
     if any(k in cleaned for k in ("split", "cut clip", "clip split")) and (any(k in cleaned for k in ("capcut", "clip", "video", "timeline")) or cleaned == "split"):
         return MobileRouteResult(handled=True, reply="Tapping Split in CapCut.", plan=plan_ui_navigation("tap", "Split"), execute_now=True)
     if any(k in cleaned for k in ("auto caption", "captions lagao", "subtitle", "captions")):
