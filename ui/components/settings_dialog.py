@@ -154,6 +154,9 @@ class SettingsDialog(QDialog):
         self._voice_combo.addItems(
             [
                 "jarvis-classic",
+                "kokoro-george",
+                "kokoro-daniel",
+                "kokoro-lewis",
                 "en_GB-northern_english_male-medium",
                 "en_GB-alan-medium",
                 "en_US-lessac-medium",
@@ -168,7 +171,7 @@ class SettingsDialog(QDialog):
         self._continuous_cb = QCheckBox("Continuous Conversation (Resume listening after reply)")
         self._continuous_cb.setChecked(settings.continuous_voice)
 
-        self._auto_speak_cb = QCheckBox("Speak AI Responses Aloud (Piper Local TTS)")
+        self._auto_speak_cb = QCheckBox("Speak AI Responses Aloud (Neural MCU JARVIS TTS)")
         self._auto_speak_cb.setChecked(settings.auto_speak_responses)
 
         speed_row = QHBoxLayout()

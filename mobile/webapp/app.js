@@ -264,11 +264,84 @@
   }
 
   let ttsDoneCallback = null;
+  let activeAudioEl = null;
+  let speechSeqId = 0;
+
+  function stopAudioPlayback() {
+    speechSeqId += 1;
+    if (activeAudioEl) {
+      try {
+        activeAudioEl.pause();
+        activeAudioEl.src = '';
+      } catch (_) {}
+      activeAudioEl = null;
+    }
+    try { window.speechSynthesis?.cancel(); } catch (_) {}
+  }
+
+  function splitSpeechClauses(text) {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return [];
+    const parts = clean.split(/(?<=[.!?।])\s+/).filter(Boolean);
+    const merged = [];
+    for (const part of parts) {
+      if (merged.length && merged[merged.length - 1].length < 22) {
+        merged[merged.length - 1] += ' ' + part;
+      } else {
+        merged.push(part);
+      }
+    }
+    return merged.length ? merged : [clean];
+  }
+
+  async function playServerJarvisAudio(text, seqId, done) {
+    const clauses = splitSpeechClauses(text);
+    const makeUrl = (chunk) => `/api/tts?text=${encodeURIComponent(chunk)}&token=${encodeURIComponent(state.token)}`;
+
+    try {
+      let nextBlobPromise = clauses.length ? fetch(makeUrl(clauses[0])).then((r) => (r.ok ? r.blob() : null)) : null;
+      for (let i = 0; i < clauses.length; i++) {
+        if (seqId !== speechSeqId) return;
+        const blob = await nextBlobPromise;
+        if (seqId !== speechSeqId || !blob || !blob.size) {
+          throw new Error('TTS stream failed');
+        }
+        if (i + 1 < clauses.length) {
+          nextBlobPromise = fetch(makeUrl(clauses[i + 1])).then((r) => (r.ok ? r.blob() : null));
+        }
+        const objUrl = URL.createObjectURL(blob);
+        state.coreState = 'SPEAKING';
+        await new Promise((resolve) => {
+          const audio = new Audio(objUrl);
+          activeAudioEl = audio;
+          audio.onended = () => {
+            URL.revokeObjectURL(objUrl);
+            if (activeAudioEl === audio) activeAudioEl = null;
+            resolve();
+          };
+          audio.onerror = () => {
+            URL.revokeObjectURL(objUrl);
+            if (activeAudioEl === audio) activeAudioEl = null;
+            resolve();
+          };
+          audio.play().catch(() => {
+            URL.revokeObjectURL(objUrl);
+            resolve();
+          });
+        });
+      }
+      done();
+    } catch (_) {
+      throw new Error('Server TTS fallback');
+    }
+  }
 
   function speakText(text, onDone = null) {
+    stopAudioPlayback();
+    const seqId = speechSeqId;
     let finished = false;
     const done = () => {
-      if (finished) return;
+      if (finished || seqId !== speechSeqId) return;
       finished = true;
       ttsDoneCallback = null;
       if (!state.recognizing && state.coreState === 'SPEAKING') state.coreState = 'IDLE';
@@ -276,10 +349,22 @@
     };
 
     if (!state.speakEnabled || !text) {
-      setTimeout(done, 180);
+      setTimeout(done, 120);
       return;
     }
 
+    // Stream neural Kokoro MCU JARVIS audio from server when connected to PC/Bridge
+    if (!isStandaloneApk() && state.token) {
+      playServerJarvisAudio(text, seqId, done).catch(() => {
+        speakLocalFallback(text, done);
+      });
+      return;
+    }
+
+    speakLocalFallback(text, done);
+  }
+
+  function speakLocalFallback(text, done) {
     // Use native Android TextToSpeech inside APK WebView for guaranteed hands-free callback
     if (window.JarvisAndroid && typeof window.JarvisAndroid.speak === 'function') {
       ttsDoneCallback = done;
@@ -292,14 +377,18 @@
     }
 
     if (!('speechSynthesis' in window)) {
-      setTimeout(done, 180);
+      setTimeout(done, 140);
       return;
     }
     try {
       window.speechSynthesis.cancel();
       const utt = new SpeechSynthesisUtterance(text);
-      utt.lang = qs('#voice-lang').value || 'en-IN';
-      utt.rate = 1.02;
+      const voices = window.speechSynthesis.getVoices?.() || [];
+      const gbMale = voices.find((v) => /en[-_]GB/i.test(v.lang) && /(ryan|george|daniel|thomas|male)/i.test(v.name));
+      if (gbMale) utt.voice = gbMale;
+      utt.lang = gbMale ? gbMale.lang : (qs('#voice-lang').value || 'en-GB');
+      utt.pitch = 0.90;
+      utt.rate = 1.04;
       const fallbackTimer = setTimeout(done, Math.min(9500, Math.max(1200, text.length * 72)));
       utt.onstart = () => { state.coreState = 'SPEAKING'; };
       utt.onend = () => {
@@ -312,7 +401,7 @@
       };
       window.speechSynthesis.speak(utt);
     } catch (_) {
-      setTimeout(done, 180);
+      setTimeout(done, 140);
     }
   }
 
@@ -633,7 +722,7 @@
   qs('#speak-toggle-btn').addEventListener('click', () => {
     state.speakEnabled = !state.speakEnabled;
     qs('#speak-toggle-btn').textContent = state.speakEnabled ? '🔊' : '🔇';
-    if (!state.speakEnabled && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+    if (!state.speakEnabled) stopAudioPlayback();
   });
 
   qs('#composer-stage-btn').addEventListener('click', () => {

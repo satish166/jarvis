@@ -18,6 +18,7 @@ LOGS_DIR = DATA_DIR / "logs"
 CONVERSATIONS_DIR = DATA_DIR / "conversations"
 MODELS_DIR = DATA_DIR / "models"
 PIPER_MODELS_DIR = MODELS_DIR / "piper"
+KOKORO_MODELS_DIR = MODELS_DIR / "kokoro"
 WHISPER_MODELS_DIR = MODELS_DIR / "whisper"
 CONFIG_JSON_PATH = DATA_DIR / "config.json"
 CUSTOM_COMMANDS_PATH = DATA_DIR / "custom_commands.json"
@@ -66,6 +67,7 @@ def ensure_data_dirs() -> None:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     CONVERSATIONS_DIR.mkdir(parents=True, exist_ok=True)
     PIPER_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    KOKORO_MODELS_DIR.mkdir(parents=True, exist_ok=True)
     WHISPER_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 

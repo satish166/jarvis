@@ -421,5 +421,11 @@ def test_compiled_android_apk_served_cleanly_over_authenticated_http(tmp_path: P
             assert resp.status == 200
             head = resp.read(4)
             assert head == b"PK\x03\x04"
+
+        tts_url = f"http://127.0.0.1:{http_port}/api/tts?text=Good+morning+sir.&token={server.credentials.token}"
+        with urllib.request.urlopen(tts_url, timeout=15.0) as resp:
+            assert resp.status == 200
+            wav_data = resp.read()
+            assert wav_data[:4] == b"RIFF" and len(wav_data) > 4000
     finally:
         server.stop()

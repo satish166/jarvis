@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import wave
@@ -49,11 +50,12 @@ class SpeechToTextEngine:
         self,
         model_size: str = "base",
         models_dir: Path = WHISPER_MODELS_DIR,
-        cpu_threads: int = 4,
+        cpu_threads: int | None = None,
     ) -> None:
         self._model_size = model_size if model_size in VALID_STT_MODELS else "base"
         self._models_dir = models_dir
-        self._cpu_threads = max(1, int(cpu_threads))
+        default_threads = min(6, max(2, (os.cpu_count() or 4) - 1))
+        self._cpu_threads = max(1, int(cpu_threads or default_threads))
         self._model: WhisperModel | None = None
         self._lock = threading.Lock()
 
@@ -111,7 +113,8 @@ class SpeechToTextEngine:
         model = self._get_model()
         segments, info = model.transcribe(
             audio_f32,
-            beam_size=2,
+            beam_size=1,
+            best_of=1,
             vad_filter=True,
             initial_prompt=initial_prompt or MULTILINGUAL_PROMPT,
             condition_on_previous_text=False,

@@ -160,6 +160,10 @@ class VoiceManager(QObject):
         self._tts_thread = threading.Thread(target=self._tts_worker_loop, name="JarvisTTSWorker", daemon=True)
         self._tts_thread.start()
 
+        # Quietly pre-warm neural TTS in background so first spoken reply has zero cold-start delay
+        if hasattr(self._tts, "warm_up"):
+            threading.Thread(target=self._tts.warm_up, name="JarvisTTSWarmup", daemon=True).start()
+
     # --- Device Discovery ---
 
     def available_input_names(self) -> list[str]:
@@ -368,7 +372,7 @@ class VoiceManager(QObject):
         else:
             if self._silence_started_at is None:
                 self._silence_started_at = now
-            elif (now - self._silence_started_at) >= 1.05:
+            elif (now - self._silence_started_at) >= 0.55:
                 self._commit_captured_speech()
                 return
 

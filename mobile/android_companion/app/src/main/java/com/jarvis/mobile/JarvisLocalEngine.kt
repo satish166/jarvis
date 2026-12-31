@@ -383,11 +383,15 @@ object JarvisLocalEngine {
             return "Standalone Phone Mode active. Try WhatsApp/Instagram/LinkedIn/App commands directly, or add your own Gemini API key in the LINK tab for full conversational AI."
         }
         val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=$key"
-        val sys = "You are J.A.R.V.I.S Phone Agent running on the user's Android device. Reply concisely in the same language (English, Hindi, or Hinglish)."
+        val sys = "You are J.A.R.V.I.S Phone Agent. Reply calmly, wittily, and concisely in 1-2 sentences like Tony Stark's JARVIS in the same language (English, Hindi, or Hinglish)."
         val bodyJson = JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().apply {
                 put("parts", JSONArray().put(JSONObject().put("text", "$sys\n\nUser: $userText")))
             }))
+            put("generationConfig", JSONObject().apply {
+                put("temperature", 0.4)
+                put("maxOutputTokens", 180)
+            })
         }
         val req = Request.Builder()
             .url(url)

@@ -12,7 +12,7 @@ import socket
 import threading
 import time
 import urllib.parse
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -35,6 +35,7 @@ from mobile.phone_actions import (
     plan_open_app,
     plan_ui_navigation,
 )
+from voice.text_to_speech import TextToSpeechEngine
 
 logger = logging.getLogger("jarvis.mobile.server")
 
@@ -144,11 +145,14 @@ class PhoneAgentCoordinator:
         assistant: JarvisAssistant | None,
         settings: JarvisSettings,
         adb: AdbBridge | None = None,
+        tts_engine: TextToSpeechEngine | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self._assistant = assistant
         self._settings = settings
         self._adb = adb or AdbBridge(getattr(settings, "adb_target", ""))
+        self._tts = tts_engine
+        self._tts_cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
         self._on_event = on_event
         self._lock = threading.RLock()
 
@@ -198,6 +202,35 @@ class PhoneAgentCoordinator:
             self._combat_core = bool(enabled)
         self._broadcast("theme_change", {"combat_core": self._combat_core})
         return self._combat_core
+
+    def synthesize_jarvis_wav(self, text: str) -> bytes:
+        """Synthesize MCU JARVIS audio WAV bytes with fast LRU caching for mobile playback."""
+        cleaned = text.strip()
+        if not cleaned:
+            return b""
+        if self._tts is None:
+            self._tts = TextToSpeechEngine(
+                default_voice=self._settings.voice_name,
+                jarvis_fx=self._settings.jarvis_voice_fx,
+            )
+        voice = self._settings.voice_name or "jarvis-classic"
+        cache_key = (cleaned[:220], voice)
+        with self._lock:
+            cached = self._tts_cache.get(cache_key)
+            if cached is not None:
+                self._tts_cache.move_to_end(cache_key)
+                return cached
+        wav_bytes = self._tts.synthesize_wav_bytes(
+            cleaned,
+            voice_name=voice,
+            speech_speed=self._settings.speech_speed,
+        )
+        if len(cleaned) <= 140 and wav_bytes:
+            with self._lock:
+                self._tts_cache[cache_key] = wav_bytes
+                while len(self._tts_cache) > 24:
+                    self._tts_cache.popitem(last=False)
+        return wav_bytes
 
     def bridge_status(self) -> dict[str, Any]:
         with self._lock:
@@ -676,6 +709,24 @@ class JarvisMobileServer:
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     self.wfile.write(apk_bytes)
+                    return
+
+                if path == "/api/tts":
+                    text_q = (query.get("text") or [""])[0].strip()
+                    if not text_q:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing text parameter"})
+                        return
+                    try:
+                        wav_bytes = server_ref.coordinator.synthesize_jarvis_wav(text_q)
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Content-Length", str(len(wav_bytes)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(wav_bytes)
                     return
 
                 if path == "/api/bootstrap":

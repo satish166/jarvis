@@ -272,7 +272,12 @@ class JarvisDashboard(QMainWindow):
         self._gesture_ctrl = GestureController(sensitivity=settings.gesture_sensitivity, parent=self)
         self._gesture_ctrl.set_camera_source(settings.camera_source)
         self._mobile_adb = AdbBridge(settings.adb_target)
-        self._mobile_coordinator = PhoneAgentCoordinator(self._assistant, settings, adb=self._mobile_adb)
+        self._mobile_coordinator = PhoneAgentCoordinator(
+            self._assistant,
+            settings,
+            adb=self._mobile_adb,
+            tts_engine=self._voice_manager._tts,
+        )
         self._mobile_server: JarvisMobileServer | None = None
         if settings.mobile_bridge_enabled:
             try:

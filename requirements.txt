@@ -12,6 +12,7 @@ langchain-google-genai>=2.0,<5.0
 # --- Phase 3: Voice Recognition (STT) & Local Neural Speech (TTS) ---
 faster-whisper>=1.1,<2.0
 piper-tts>=1.2,<2.0
+kokoro-onnx>=0.4.9
 numpy>=1.26,<3.0
 
 # --- Phase 4: Wake Word Detection (ONNX Runtime; cross-platform Linux + Windows) ---

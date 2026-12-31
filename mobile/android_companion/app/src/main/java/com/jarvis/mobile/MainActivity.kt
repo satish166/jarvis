@@ -193,10 +193,32 @@ class MainActivity : AppCompatActivity() {
         }, 350L)
     }
 
+    private fun selectBritishButlerVoice(engine: TextToSpeech) {
+        engine.language = Locale.UK
+        engine.setPitch(0.88f)
+        engine.setSpeechRate(1.06f)
+        val voices = runCatching { engine.voices }.getOrNull() ?: return
+        // Prefer Google UK English male neural/local voice variants (gbd, rjs, gbc, fis)
+        val preferred = voices
+            .filter { it.locale?.language == "en" && it.locale?.country == "GB" }
+            .sortedByDescending { v ->
+                val n = v.name.lowercase()
+                var score = 0
+                if (n.contains("gbd") || n.contains("rjs") || n.contains("fis") || n.contains("male") || n.contains("ryan") || n.contains("daniel")) score += 50
+                if (n.contains("gba") || n.contains("gbb") || n.contains("gbc") || n.contains("female")) score -= 25
+                if (!v.isNetworkConnectionRequired) score += 10
+                score
+            }
+            .firstOrNull()
+        if (preferred != null) {
+            runCatching { engine.voice = preferred }
+        }
+    }
+
     private fun initTextToSpeech() {
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale("en", "IN")
+                tts?.let { selectBritishButlerVoice(it) }
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
@@ -425,7 +447,15 @@ class MainActivity : AppCompatActivity() {
         fun speak(text: String, lang: String) {
             mainHandler.post {
                 JarvisWakeService.setUiMicBusy(true)
-                tts?.language = if (lang.startsWith("hi")) Locale("hi", "IN") else Locale("en", "IN")
+                tts?.let { engine ->
+                    if (lang.startsWith("hi")) {
+                        engine.language = Locale("hi", "IN")
+                        engine.setPitch(0.92f)
+                        engine.setSpeechRate(1.05f)
+                    } else {
+                        selectBritishButlerVoice(engine)
+                    }
+                }
                 val params = Bundle()
                 val res = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, "jarvis_${System.currentTimeMillis()}")
                 if (res != TextToSpeech.SUCCESS) {
