@@ -26,6 +26,8 @@ import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -54,6 +56,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingWakeOnly: Boolean = false
     private var pendingLiveAfterOverlay: Boolean = false
     private var pendingGoalAfterOverlay: String? = null
+    private var transientStandalone: Boolean = false
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private lateinit var fileChooserLauncher: ActivityResultLauncher<Intent>
 
@@ -116,6 +119,24 @@ class MainActivity : AppCompatActivity() {
                     pageReady = true
                     flushPendingWake()
                     pushNativeStatusToWeb()
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    if (request?.isForMainFrame == true && !transientStandalone) {
+                        transientStandalone = true
+                        mainHandler.post {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "PC Server unreachable — switched cleanly to Standalone Phone Mode.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            view?.loadUrl("file:///android_asset/webapp/index.html")
+                        }
+                    }
                 }
             }
 
@@ -380,6 +401,7 @@ class MainActivity : AppCompatActivity() {
         val token = prefs.getString("token", "") ?: ""
 
         pageReady = false
+        transientStandalone = false
         if (host.isBlank() || token.isBlank()) {
             JarvisBridgeClient.disconnect()
             webView.loadUrl("file:///android_asset/webapp/index.html")
@@ -401,6 +423,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun isStandaloneMode(): Boolean {
+            if (transientStandalone) return true
             val h = prefs.getString("server_host", "") ?: ""
             val t = prefs.getString("token", "") ?: ""
             return h.isBlank() || t.isBlank()
