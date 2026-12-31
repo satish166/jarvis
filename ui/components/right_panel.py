@@ -1,4 +1,4 @@
-"""Right HUD panel: AI Brain, active model, recent commands, vision/gestures, and automation."""
+"""Right HUD sidebar streamlined into 3 balanced Obsidian Glass cards."""
 
 from __future__ import annotations
 
@@ -6,17 +6,28 @@ from datetime import datetime
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLayout,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 from config.settings import JarvisSettings, has_gemini_api_key
 from core.hardware import HardwareProfile
 from ui.components.hud_panel import HudPanel
 from ui.components.vision_preview import VisionPreviewWidget
-from ui.styles.theme import MONO_FONT_FAMILY, HudPalette, get_palette
+from ui.styles.theme import MONO_FONT_FAMILY, HudPalette, get_palette, hex_rgba
 
 
 class RightPanel(QWidget):
-    """Displays AI brain readiness, active model selector, recent feed, camera/gesture, and automation."""
+    """Displays AI engine switcher, camera/hand-gesture controls, and live activity + guard."""
 
     camera_toggle_requested = Signal(bool)
     air_mouse_toggle_requested = Signal(bool)
@@ -52,21 +63,27 @@ class RightPanel(QWidget):
         container.setMinimumWidth(240)
         layout = QVBoxLayout(container)
         layout.setContentsMargins(2, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(9)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         scroll.setWidget(container)
 
-        # 1. AI Brain & Model Status + Dual Provider Cards + Switcher
-        self._brain_panel = HudPanel("AI BRAIN", badge="PHASE 2", palette=self._palette)
+        # Card 1: Neural Engine & Provider Switcher
+        self._brain_panel = HudPanel("NEURAL ENGINE", badge="READY", palette=self._palette)
+        self._brain_panel.body_layout.setSpacing(5)
         self._brain_status_lbl = QLabel()
         self._brain_status_lbl.setWordWrap(True)
-        self._brain_status_lbl.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self._brain_status_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600;")
 
         provider_row = QHBoxLayout()
-        provider_row.setSpacing(6)
+        provider_row.setSpacing(8)
         self._gemini_card = QLabel("GEMINI\nSTANDBY")
         self._gemini_card.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._gemini_card.setFixedHeight(38)
+        self._gemini_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._ollama_card = QLabel("OLLAMA\nREADY")
         self._ollama_card.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._ollama_card.setFixedHeight(38)
+        self._ollama_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         provider_row.addWidget(self._gemini_card, 1)
         provider_row.addWidget(self._ollama_card, 1)
 
@@ -97,17 +114,18 @@ class RightPanel(QWidget):
         self._brain_panel.body_layout.addWidget(self._switch_provider_btn)
         layout.addWidget(self._brain_panel)
 
-        # 2. Camera & Hand Gesture Status + Tactical Radar Viewport
-        self._vision_panel = HudPanel("VISION & GESTURES", badge="PHASE 5", palette=self._palette)
+        # Card 2: Vision, Optical Feed & Air Mouse
+        self._vision_panel = HudPanel("VISION & GESTURES", badge="STANDBY", palette=self._palette)
+        self._vision_panel.body_layout.setSpacing(5)
         self._vision_preview = VisionPreviewWidget(palette=self._palette)
         self._vision_preview.set_sensor_state(bool(hardware.cameras), active=False)
 
         self._cam_status_lbl = QLabel()
         self._cam_status_lbl.setWordWrap(True)
-        self._cam_status_lbl.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self._cam_status_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600;")
 
         self._gesture_status_lbl = QLabel(
-            "Gestures: Standby (Open Palm, Thumbs Up/Down, Index, Two Fingers, Swipe)"
+            "Gestures: Open Palm • Thumbs • Index • 2-Finger • Swipe"
         )
         self._gesture_status_lbl.setWordWrap(True)
         self._gesture_status_lbl.setObjectName("HudSecondary")
@@ -137,29 +155,37 @@ class RightPanel(QWidget):
         self._vision_panel.body_layout.addWidget(self._vision_lab_btn)
         layout.addWidget(self._vision_panel)
 
-        # 3. Desktop Automation Status
-        self._auto_panel = HudPanel("AUTOMATION", badge="ALLOWLIST LIVE", palette=self._palette)
-        self._auto_status_lbl = QLabel(
-            "Safe Allowlist Engine: Active\n"
-            "Apps, Browser, Media, Volume & Screenshots ready.\n"
-            "Sensitive actions require confirmation."
-        )
-        self._auto_status_lbl.setWordWrap(True)
-        self._auto_status_lbl.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
-        self._auto_status_lbl.setObjectName("HudSecondary")
-        self._auto_status_lbl.setStyleSheet("font-size: 11px; line-height: 1.35;")
-        self._auto_panel.body_layout.addWidget(self._auto_status_lbl)
-        layout.addWidget(self._auto_panel)
-
-        # 4. Recent Commands / Live Intelligence Feed
-        self._feed_panel = HudPanel("RECENT ACTIVITY FEED", badge="LIVE", palette=self._palette)
+        # Card 3: Unified Live Activity Feed + Automation Safe Guard Footer
+        self._feed_panel = HudPanel("LIVE ACTIVITY & GUARD", badge="LIVE", palette=self._palette)
         self._feed_layout = QVBoxLayout()
         self._feed_layout.setContentsMargins(0, 0, 0, 0)
         self._feed_layout.setSpacing(6)
         self._feed_panel.body_layout.addLayout(self._feed_layout)
-        layout.addWidget(self._feed_panel)
 
-        layout.addStretch(1)
+        self._guard_box = QFrame()
+        self._guard_box.setObjectName("HudTelemetryBox")
+        guard_col = QVBoxLayout(self._guard_box)
+        guard_col.setContentsMargins(10, 7, 10, 7)
+        guard_col.setSpacing(2)
+        guard_hdr = QLabel("AUTOMATION SAFE GUARD • ALLOWLIST ACTIVE")
+        guard_hdr.setObjectName("HudSectionTitle")
+        guard_hdr.setStyleSheet("font-size: 9.5px; letter-spacing: 1.2px;")
+        self._auto_status_lbl = QLabel(
+            "Apps, browser, media, volume & screenshots enabled. Sensitive actions confirm."
+        )
+        self._auto_status_lbl.setWordWrap(True)
+        self._auto_status_lbl.setObjectName("HudSecondary")
+        self._auto_status_lbl.setStyleSheet("font-size: 10.5px;")
+        guard_col.addWidget(guard_hdr)
+        guard_col.addWidget(self._auto_status_lbl)
+
+        self._feed_panel.body_layout.addStretch(1)
+        self._feed_panel.body_layout.addWidget(self._guard_box)
+
+        # Compatibility alias pointing to _feed_panel
+        self._auto_panel = self._feed_panel
+        layout.addWidget(self._feed_panel, 1)
+
         self.refresh_status(settings)
 
     def tick_vision(self, dt: float) -> None:
@@ -184,20 +210,21 @@ class RightPanel(QWidget):
             self._vision_preview.set_frame(None)
         else:
             self._cam_toggle_btn.setText("ENABLE CAMERA")
+            self._vision_panel.set_badge("STANDBY", self._palette.text_muted)
             self._vision_preview.set_frame(None)
 
     def set_air_mouse_active(self, active: bool) -> None:
         self._air_mouse_btn.blockSignals(True)
         self._air_mouse_btn.setChecked(active)
-        self._air_mouse_btn.blockSignals(False)
         self._air_mouse_btn.setText("AIR MOUSE: ON" if active else "AIR MOUSE")
+        self._air_mouse_btn.blockSignals(False)
 
     def set_gesture_pose(self, pose_text: str) -> None:
-        self._gesture_status_lbl.setText(f"Gesture: {pose_text}")
+        self._gesture_status_lbl.setText(pose_text)
 
     def set_palette(self, palette: HudPalette) -> None:
         self._palette = palette
-        for panel in (self._brain_panel, self._vision_panel, self._auto_panel, self._feed_panel):
+        for panel in (self._brain_panel, self._vision_panel, self._feed_panel):
             panel.set_palette(palette)
         self._vision_preview.set_palette(palette)
         self._active_model_lbl.setStyleSheet(f"font-size: 11px; color: {palette.accent_primary};")
@@ -206,8 +233,8 @@ class RightPanel(QWidget):
             row_frame = self._feed_layout.itemAt(i).widget()
             if isinstance(row_frame, QFrame):
                 row_frame.setStyleSheet(
-                    f"QFrame {{ background-color: {palette.bg_panel_alt}; "
-                    f"border: 1px solid {palette.border_subtle}; border-radius: 7px; }}"
+                    f"QFrame#JarvisActivityRow {{ background-color: {hex_rgba(palette.accent_primary, 12)}; "
+                    f"border: 1px solid {palette.border_subtle}; border-radius: 10px; }}"
                 )
         self.refresh_status(self._settings)
 
@@ -238,7 +265,6 @@ class RightPanel(QWidget):
     def refresh_status(self, settings: JarvisSettings) -> None:
         self._settings = settings
 
-        # Populate dashboard model selector cleanly without re-firing change signal
         self._model_selector.blockSignals(True)
         self._model_selector.clear()
         local_models = list(dict.fromkeys([settings.ollama_model, *self._hardware.ollama_models, "llama3.2:3b"]))
@@ -295,7 +321,7 @@ class RightPanel(QWidget):
         else:
             self._switch_provider_btn.setText(f"SWITCH TO GEMINI ({gem_model})")
 
-        # Style dual LLM status mini-cards (Ref 1 style)
+        # Obsidian Glass dual provider status pills
         gem_border = self._palette.status_ok if gemini_configured else self._palette.status_warn
         gem_state = "LINKED" if gemini_configured else "NO KEY"
         if settings.ai_provider == "gemini" and gemini_configured:
@@ -303,20 +329,22 @@ class RightPanel(QWidget):
         self._gemini_card.setText(f"GEMINI CLOUD\n● {gem_state}")
         self._gemini_card.setStyleSheet(
             f"font-family: {MONO_FONT_FAMILY}; font-size: 10px; font-weight: 700; "
-            f"color: {gem_border}; background: {self._palette.bg_panel_alt}; "
-            f"border: 1px solid {gem_border}; border-radius: 7px; padding: 5px;"
+            f"color: {gem_border}; background: {hex_rgba(gem_border, 20)}; "
+            f"border: 1px solid {hex_rgba(gem_border, 125)}; border-radius: 10px; padding: 5px;"
         )
 
         oll_ok = self._hardware.ollama_running
-        oll_border = self._palette.accent_primary if settings.ai_provider == "ollama" and oll_ok else (
-            self._palette.status_ok if oll_ok else self._palette.status_crit
+        oll_border = (
+            self._palette.accent_primary
+            if settings.ai_provider == "ollama" and oll_ok
+            else (self._palette.status_ok if oll_ok else self._palette.status_crit)
         )
         oll_state = settings.ollama_model if oll_ok else "OFFLINE"
         self._ollama_card.setText(f"OLLAMA LOCAL\n● {oll_state}")
         self._ollama_card.setStyleSheet(
             f"font-family: {MONO_FONT_FAMILY}; font-size: 10px; font-weight: 700; "
-            f"color: {oll_border}; background: {self._palette.bg_panel_alt}; "
-            f"border: 1px solid {oll_border}; border-radius: 7px; padding: 5px;"
+            f"color: {oll_border}; background: {hex_rgba(oll_border, 20)}; "
+            f"border: 1px solid {hex_rgba(oll_border, 125)}; border-radius: 10px; padding: 5px;"
         )
 
         # Camera & Vision
@@ -351,12 +379,13 @@ class RightPanel(QWidget):
             tag_color = self._palette.status_crit
 
         item = QFrame()
+        item.setObjectName("JarvisActivityRow")
         item.setStyleSheet(
-            f"QFrame {{ background-color: {self._palette.bg_panel_alt}; "
-            f"border: 1px solid {self._palette.border_subtle}; border-radius: 7px; }}"
+            f"QFrame#JarvisActivityRow {{ background-color: {hex_rgba(self._palette.accent_primary, 12)}; "
+            f"border: 1px solid {self._palette.border_subtle}; border-radius: 10px; }}"
         )
         row = QHBoxLayout(item)
-        row.setContentsMargins(8, 6, 8, 6)
+        row.setContentsMargins(8, 5, 8, 5)
         row.setSpacing(8)
 
         badge = QLabel(tag_upper)
@@ -364,7 +393,8 @@ class RightPanel(QWidget):
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge.setStyleSheet(
             f"font-family: {MONO_FONT_FAMILY}; font-size: 9px; font-weight: 700; "
-            f"color: {tag_color}; border: 1px solid {tag_color}; border-radius: 4px; padding: 2px;"
+            f"color: {tag_color}; background: {hex_rgba(tag_color, 18)}; "
+            f"border: 1px solid {hex_rgba(tag_color, 120)}; border-radius: 6px; padding: 2px;"
         )
 
         text_lbl = QLabel(f"{datetime.now().strftime('%H:%M:%S')}  {message}")
@@ -375,7 +405,10 @@ class RightPanel(QWidget):
         row.addWidget(text_lbl, 1)
 
         self._feed_layout.insertWidget(0, item)
-        while self._feed_layout.count() > 6:
+        while self._feed_layout.count() > 2:
             old = self._feed_layout.takeAt(self._feed_layout.count() - 1)
             if old and old.widget():
-                old.widget().deleteLater()
+                evicted = old.widget()
+                evicted.hide()
+                evicted.setParent(None)
+                evicted.deleteLater()

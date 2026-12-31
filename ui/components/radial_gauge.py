@@ -1,8 +1,10 @@
-"""Circular HUD arc gauge widget with smooth value interpolation."""
+"""Minimalist Obsidian Glass circular arc gauge widget with smooth value interpolation."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt
+import math
+
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QConicalGradient, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
@@ -10,13 +12,13 @@ from ui.styles.theme import DISPLAY_FONT_FAMILY, MONO_FONT_FAMILY, HudPalette, g
 
 
 class RadialGauge(QWidget):
-    """Animated circular HUD meter for CPU, RAM, disk, and core health."""
+    """Animated thin-stroke circular HUD meter for CPU, RAM, and storage."""
 
     def __init__(
         self,
         label: str,
         palette: HudPalette | None = None,
-        size: int = 86,
+        size: int = 80,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -34,7 +36,6 @@ class RadialGauge(QWidget):
     def set_value(self, value: float, subtext: str = "") -> None:
         self._target_value = max(0.0, min(100.0, float(value)))
         self._subtext = subtext
-        # Smooth ease step when called periodically; immediate convergence when close
         delta = self._target_value - self._display_value
         if abs(delta) < 0.5:
             self._display_value = self._target_value
@@ -62,58 +63,61 @@ class RadialGauge(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         side = float(min(self.width(), self.height()))
-        pad = 9.0
+        pad = 8.5
         rect = QRectF(pad, pad, side - 2 * pad, side - 2 * pad)
         center = rect.center()
+        outer_r = rect.width() * 0.5 + 3.0
 
-        # Subtle outer guide ring
-        guide_color = QColor(self._palette.accent_primary)
-        guide_color.setAlpha(42)
-        painter.setPen(QPen(guide_color, 1.0, Qt.PenStyle.DashLine))
-        painter.drawEllipse(rect.adjusted(-3, -3, 3, 3))
+        # Subtle delicate precision outer ticks (12 clock positions)
+        tick_c = QColor(self._palette.accent_primary)
+        tick_c.setAlpha(46)
+        painter.setPen(QPen(tick_c, 0.9))
+        for i in range(12):
+            ang = i * (math.tau / 12.0)
+            p1 = QPointF(center.x() + math.cos(ang) * (outer_r - 2.0), center.y() + math.sin(ang) * (outer_r - 2.0))
+            p2 = QPointF(center.x() + math.cos(ang) * outer_r, center.y() + math.sin(ang) * outer_r)
+            painter.drawLine(p1, p2)
 
-        # Background arc track (270 deg sweep starting at 225 deg)
+        # Clean recessed arc track
         track_color = QColor(self._palette.accent_primary)
-        track_color.setAlpha(38)
-        track_pen = QPen(track_color, 7.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-        painter.setPen(track_pen)
+        track_color.setAlpha(30)
+        painter.setPen(QPen(track_color, 4.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawArc(rect, 225 * 16, -270 * 16)
 
-        # Glowing active arc
+        # Luminous sleek active arc
         active_color = self._active_color()
         sweep = -270.0 * (self._display_value / 100.0)
         if abs(sweep) > 0.5:
             glow_color = QColor(active_color)
-            glow_color.setAlpha(55)
-            painter.setPen(QPen(glow_color, 12.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            glow_color.setAlpha(48)
+            painter.setPen(QPen(glow_color, 9.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.drawArc(rect, 225 * 16, int(sweep * 16))
 
             grad = QConicalGradient(center, 225)
             grad.setColorAt(0.0, active_color)
             grad.setColorAt(0.65, QColor(self._palette.accent_secondary))
             grad.setColorAt(1.0, active_color)
-            painter.setPen(QPen(grad, 6.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setPen(QPen(grad, 4.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.drawArc(rect, 225 * 16, int(sweep * 16))
 
-        # Center percentage text
+        # Crisp center readout
         painter.setPen(QColor(self._palette.text_primary))
-        val_font = QFont(MONO_FONT_FAMILY.split(",")[0].strip(), 13, QFont.Weight.Bold)
+        val_font = QFont(MONO_FONT_FAMILY.split(",")[0].strip(), 12, QFont.Weight.Bold)
         painter.setFont(val_font)
         painter.drawText(rect.adjusted(0, -6, 0, -4), Qt.AlignmentFlag.AlignCenter, f"{int(round(self._display_value))}%")
 
-        # Label underneath
         painter.setPen(QColor(self._palette.accent_primary))
         lbl_font = QFont(DISPLAY_FONT_FAMILY.split(",")[0].strip(), 8, QFont.Weight.Bold)
         lbl_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.3)
         painter.setFont(lbl_font)
-        painter.drawText(rect.adjusted(0, 26, 0, 2), Qt.AlignmentFlag.AlignCenter, self._label)
+        painter.drawText(rect.adjusted(0, 25, 0, 2), Qt.AlignmentFlag.AlignCenter, self._label)
 
         if self._subtext:
             painter.setPen(QColor(self._palette.text_secondary))
             sub_font = QFont(MONO_FONT_FAMILY.split(",")[0].strip(), 7)
             painter.setFont(sub_font)
             painter.drawText(
-                QRectF(4, side - 17, side - 8, 13),
+                QRectF(4, side - 16, side - 8, 12),
                 Qt.AlignmentFlag.AlignCenter,
                 self._subtext,
             )

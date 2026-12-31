@@ -1,8 +1,8 @@
-"""Glassmorphic chamfered holographic HUD panel container."""
+"""Modern translucent obsidian glass HUD panel container."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
@@ -10,19 +10,19 @@ from ui.styles.theme import HudPalette, get_palette, hex_rgba
 
 
 class HudPanel(QFrame):
-    """Translucent dark-navy HUD card with chamfered corners and glowing brackets."""
+    """Sleek rounded obsidian glass card with subtle rim light and crisp section header."""
 
     def __init__(
         self,
         title: str = "",
         badge: str = "",
         palette: HudPalette | None = None,
-        chamfer: int = 12,
+        chamfer: int = 14,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._palette = palette or get_palette("cyan")
-        self._chamfer = chamfer
+        self._radius = float(max(10, min(18, chamfer)))
         self._title_text = title.upper() if title else ""
         self._badge_text = badge.upper() if badge else ""
         self._badge_color: str | None = None
@@ -32,23 +32,24 @@ class HudPanel(QFrame):
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._root_layout = QVBoxLayout(self)
-        self._root_layout.setContentsMargins(14, 12, 14, 12)
+        self._root_layout.setContentsMargins(14, 11, 14, 11)
         self._root_layout.setSpacing(8)
 
         self._title_label: QLabel | None = None
         self._badge_label: QLabel | None = None
+        self._accent_bar: QFrame | None = None
 
         if self._title_text or self._badge_text:
             header = QHBoxLayout()
-            header.setContentsMargins(0, 0, 0, 2)
+            header.setContentsMargins(0, 0, 0, 3)
             header.setSpacing(8)
 
-            self._dot = QLabel("●")
-            self._dot.setFixedWidth(12)
-            self._dot.setStyleSheet(
-                f"color: {self._palette.accent_primary}; font-size: 9px; background: transparent;"
+            self._accent_bar = QFrame()
+            self._accent_bar.setFixedSize(3, 12)
+            self._accent_bar.setStyleSheet(
+                f"background-color: {self._palette.accent_primary}; border-radius: 1.5px; border: none;"
             )
-            header.addWidget(self._dot)
+            header.addWidget(self._accent_bar)
 
             self._title_label = QLabel(self._title_text)
             self._title_label.setObjectName("HudSectionTitle")
@@ -61,21 +62,19 @@ class HudPanel(QFrame):
                 header.addWidget(self._badge_label)
 
             self._root_layout.addLayout(header)
-        else:
-            self._dot = None
 
         self.body_layout = QVBoxLayout()
         self.body_layout.setContentsMargins(0, 0, 0, 0)
-        self.body_layout.setSpacing(8)
+        self.body_layout.setSpacing(7)
         self._root_layout.addLayout(self.body_layout, 1)
 
     def set_palette(self, palette: HudPalette) -> None:
         """Update panel colors dynamically when theme accent changes."""
         self._palette = palette
         self._frame_cache = None
-        if self._dot is not None:
-            self._dot.setStyleSheet(
-                f"color: {palette.accent_primary}; font-size: 9px; background: transparent;"
+        if self._accent_bar is not None:
+            self._accent_bar.setStyleSheet(
+                f"background-color: {palette.accent_primary}; border-radius: 1.5px; border: none;"
             )
         if self._badge_label is not None and self._badge_color is not None:
             self.set_badge(self._badge_label.text(), self._badge_color)
@@ -89,17 +88,16 @@ class HudPanel(QFrame):
         self._badge_color = color
         if color:
             self._badge_label.setStyleSheet(
-                f"background-color: {hex_rgba(self._palette.accent_primary, 18)};"
-                f"border: 1px solid {color};"
-                f"border-radius: 10px;"
+                f"background-color: {hex_rgba(color, 22)};"
+                f"border: 1px solid {hex_rgba(color, 110)};"
+                f"border-radius: 9px;"
                 f"padding: 2px 8px;"
-                f"font-size: 10px;"
+                f"font-size: 9.5px;"
                 f"font-weight: 700;"
                 f"color: {color};"
             )
 
     def set_highlighted(self, highlighted: bool) -> None:
-        """Toggle emphasized border glow."""
         self._highlighted = highlighted
         self._frame_cache = None
         self.update()
@@ -114,55 +112,45 @@ class HudPanel(QFrame):
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        w = float(iw) - 2.0
-        h = float(ih) - 2.0
-        c = float(min(self._chamfer, max(4, int(min(w, h) * 0.14))))
-        x0, y0 = 1.0, 1.0
-        x1, y1 = x0 + w, y0 + h
-
+        rect = QRectF(1.0, 1.0, float(iw) - 2.0, float(ih) - 2.0)
         path = QPainterPath()
-        path.moveTo(x0 + c, y0)
-        path.lineTo(x1 - 4.0, y0)
-        path.lineTo(x1, y0 + 4.0)
-        path.lineTo(x1, y1 - c)
-        path.lineTo(x1 - c, y1)
-        path.lineTo(x0 + 4.0, y1)
-        path.lineTo(x0, y1 - 4.0)
-        path.lineTo(x0, y0 + c)
-        path.closeSubpath()
+        path.addRoundedRect(rect, self._radius, self._radius)
 
-        grad = QLinearGradient(QPointF(0, y0), QPointF(0, y1))
+        grad = QLinearGradient(QPointF(0, rect.top()), QPointF(0, rect.bottom()))
         if self._palette.name == "combat_red":
-            grad.setColorAt(0.0, QColor(42, 8, 16, 210))
-            grad.setColorAt(0.5, QColor(28, 5, 11, 198))
-            grad.setColorAt(1.0, QColor(18, 3, 7, 216))
+            grad.setColorAt(0.0, QColor(36, 12, 18, 200))
+            grad.setColorAt(1.0, QColor(18, 7, 11, 212))
         else:
-            grad.setColorAt(0.0, QColor(9, 26, 48, 205))
-            grad.setColorAt(0.5, QColor(6, 18, 34, 192))
-            grad.setColorAt(1.0, QColor(4, 13, 26, 212))
+            grad.setColorAt(0.0, QColor(16, 25, 45, 190))
+            grad.setColorAt(0.55, QColor(11, 18, 33, 182))
+            grad.setColorAt(1.0, QColor(8, 13, 25, 198))
         painter.fillPath(path, grad)
 
+        # Crisp modern glass rim + subtle top specular highlight
         accent = QColor(self._palette.accent_primary)
-        border_color = QColor(accent)
-        border_color.setAlpha(155 if self._highlighted else 68)
-        painter.setPen(QPen(border_color, 1.2 if self._highlighted else 1.0))
+        rim = QColor(150, 215, 255, 44) if self._palette.name != "combat_red" else QColor(255, 75, 100, 75)
+        if self._highlighted:
+            rim = QColor(accent)
+            rim.setAlpha(135)
+        painter.setPen(QPen(rim, 1.1 if self._highlighted else 1.0))
         painter.drawPath(path)
 
-        top_glow = QColor(accent)
-        top_glow.setAlpha(140 if self._highlighted else 80)
-        painter.setPen(QPen(top_glow, 1.4))
-        painter.drawLine(QPointF(x0 + c + 8.0, y0 + 1.0), QPointF(x0 + min(w * 0.42, 130.0), y0 + 1.0))
+        sheen = QLinearGradient(QPointF(rect.left() + 20, rect.top()), QPointF(rect.right() - 20, rect.top()))
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 0))
+        sheen.setColorAt(0.5, QColor(255, 255, 255, 28))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setPen(QPen(sheen, 1.0))
+        painter.drawLine(
+            QPointF(rect.left() + self._radius, rect.top() + 0.5),
+            QPointF(rect.right() - self._radius, rect.top() + 0.5),
+        )
 
-        bracket_color = QColor(accent)
-        bracket_color.setAlpha(230 if self._highlighted else 175)
-        painter.setPen(QPen(bracket_color, 2.0))
-        b = 11.0
-        painter.drawLine(QPointF(x0, y0 + c + b), QPointF(x0, y0 + c))
-        painter.drawLine(QPointF(x0, y0 + c), QPointF(x0 + c, y0))
-        painter.drawLine(QPointF(x0 + c, y0), QPointF(x0 + c + b, y0))
-        painter.drawLine(QPointF(x1, y1 - c - b), QPointF(x1, y1 - c))
-        painter.drawLine(QPointF(x1, y1 - c), QPointF(x1 - c, y1))
-        painter.drawLine(QPointF(x1 - c, y1), QPointF(x1 - c - b, y1))
+        # Subtle header divider
+        if self._title_text:
+            div = QColor(accent)
+            div.setAlpha(30)
+            painter.setPen(QPen(div, 0.8))
+            painter.drawLine(QPointF(rect.left() + 14.0, rect.top() + 31.0), QPointF(rect.right() - 14.0, rect.top() + 31.0))
 
         painter.end()
         self._frame_cache = pixmap

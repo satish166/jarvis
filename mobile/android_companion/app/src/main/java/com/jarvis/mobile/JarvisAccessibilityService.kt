@@ -1,0 +1,285 @@
+package com.jarvis.mobile
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Path
+import android.graphics.Rect
+import android.net.Uri
+import android.os.Bundle
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import org.json.JSONArray
+import org.json.JSONObject
+
+class JarvisAccessibilityService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: JarvisAccessibilityService? = null
+            private set
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        JarvisBridgeClient.notifyStatusChanged(this)
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Passive inspection happens on demand via read_screen or plan execution.
+    }
+
+    override fun onInterrupt() {
+        // No-op
+    }
+
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        JarvisBridgeClient.notifyStatusChanged(this)
+        super.onDestroy()
+    }
+
+    fun dumpInteractiveNodes(): JSONArray {
+        val result = JSONArray()
+        val root = rootInActiveWindow ?: return result
+        collectNodes(root, result)
+        return result
+    }
+
+    private fun collectNodes(node: AccessibilityNodeInfo?, out: JSONArray) {
+        if (node == null || out.length() >= 80) return
+        val txt = node.text?.toString()?.trim() ?: ""
+        val desc = node.contentDescription?.toString()?.trim() ?: ""
+        val rid = node.viewIdResourceName ?: ""
+        val cls = node.className?.toString() ?: ""
+        val editable = node.isEditable || cls.contains("EditText")
+        if (txt.isNotEmpty() || desc.isNotEmpty() || node.isClickable || editable || node.isScrollable) {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val obj = JSONObject()
+            obj.put("text", txt)
+            obj.put("content_desc", desc)
+            obj.put("resource_id", rid)
+            obj.put("clickable", node.isClickable)
+            obj.put("editable", editable)
+            obj.put("scrollable", node.isScrollable)
+            obj.put("cx", rect.centerX())
+            obj.put("cy", rect.centerY())
+            out.put(obj)
+        }
+        for (i in 0 until node.childCount) {
+            collectNodes(node.getChild(i), out)
+        }
+    }
+
+    private fun findMatchingNodes(
+        node: AccessibilityNodeInfo?,
+        query: String,
+        partial: Boolean,
+        out: MutableList<AccessibilityNodeInfo>
+    ) {
+        if (node == null) return
+        val q = query.trim().lowercase()
+        val txt = node.text?.toString()?.trim()?.lowercase() ?: ""
+        val desc = node.contentDescription?.toString()?.trim()?.lowercase() ?: ""
+        val rid = node.viewIdResourceName?.trim()?.lowercase() ?: ""
+
+        val matched = if (partial) {
+            (txt.isNotEmpty() && txt.contains(q)) ||
+                (desc.isNotEmpty() && desc.contains(q)) ||
+                (rid.isNotEmpty() && rid.contains(q))
+        } else {
+            txt == q || desc == q || rid == q
+        }
+        if (matched) {
+            out.add(node)
+        }
+        for (i in 0 until node.childCount) {
+            findMatchingNodes(node.getChild(i), query, partial, out)
+        }
+    }
+
+    private fun clickNodeOrAncestor(target: AccessibilityNodeInfo): Boolean {
+        var cur: AccessibilityNodeInfo? = target
+        while (cur != null) {
+            if (cur.isClickable) {
+                return cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            cur = cur.parent
+        }
+        val rect = Rect()
+        target.getBoundsInScreen(rect)
+        return tapCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+    }
+
+    private fun tapCoordinates(x: Float, y: Float): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 65L)
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    private fun swipeVertical(scrollDown: Boolean): Boolean {
+        val dm = resources.displayMetrics
+        val x = dm.widthPixels * 0.5f
+        val startY = dm.heightPixels * (if (scrollDown) 0.78f else 0.25f)
+        val endY = dm.heightPixels * (if (scrollDown) 0.25f else 0.78f)
+        val path = Path().apply {
+            moveTo(x, startY)
+            lineTo(x, endY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 280L)
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    private fun setNodeText(node: AccessibilityNodeInfo, value: String): Boolean {
+        clickNodeOrAncestor(node)
+        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+        }
+        if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            return true
+        }
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(ClipData.newPlainText("jarvis_input", value))
+        return node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+    }
+
+    fun executePlan(plan: JSONObject): JSONObject {
+        val steps = plan.optJSONArray("steps") ?: JSONArray()
+        val logs = mutableListOf<String>()
+        var lastNodes = JSONArray()
+
+        for (i in 0 until steps.length()) {
+            val step = steps.getJSONObject(i)
+            val op = step.optString("op")
+            val params = step.optJSONObject("params") ?: JSONObject()
+
+            when (op) {
+                "wait_ms" -> {
+                    val ms = params.optLong("ms", 400L).coerceIn(50L, 4000L)
+                    Thread.sleep(ms)
+                }
+                "launch_app" -> {
+                    val pkg = params.optString("package")
+                    val appLabel = params.optString("app_name")
+                    var intent = if (pkg.contains('.')) packageManager.getLaunchIntentForPackage(pkg) else null
+                    if (intent == null) {
+                        // Dynamic fallback across ALL installed launcher apps on whichever phone is running this APK
+                        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                        val matchQuery = (appLabel.ifBlank { pkg }).lowercase()
+                        val resolved = packageManager.queryIntentActivities(mainIntent, 0).firstOrNull { ri ->
+                            val lbl = ri.loadLabel(packageManager)?.toString()?.lowercase() ?: ""
+                            lbl == matchQuery || lbl.contains(matchQuery)
+                        }
+                        val foundPkg = resolved?.activityInfo?.packageName
+                        if (!foundPkg.isNullOrBlank()) {
+                            intent = packageManager.getLaunchIntentForPackage(foundPkg)
+                        }
+                    }
+                    if (intent == null) {
+                        return JSONObject().apply {
+                            put("ok", false)
+                            put("message", "App '${appLabel.ifBlank { pkg }}' not installed on this phone.")
+                        }
+                    }
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    startActivity(intent)
+                    logs.add("Launched ${appLabel.ifBlank { pkg }}")
+                }
+                "deep_link" -> {
+                    val uri = Uri.parse(params.optString("uri"))
+                    val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                    logs.add("Opened $uri")
+                }
+                "global_action" -> {
+                    when (params.optString("name")) {
+                        "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+                        "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+                        "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+                    }
+                    logs.add("Nav ${params.optString("name")}")
+                }
+                "scroll" -> {
+                    val down = params.optString("direction", "down") == "down"
+                    swipeVertical(down)
+                    logs.add("Scroll ${if (down) "down" else "up"}")
+                }
+                "read_screen" -> {
+                    lastNodes = dumpInteractiveNodes()
+                    logs.add("Read ${lastNodes.length()} UI nodes")
+                }
+                "find_click", "find_click_optional", "find_input" -> {
+                    val root = rootInActiveWindow
+                    if (root == null) {
+                        if (op == "find_click_optional") continue
+                        return JSONObject().apply {
+                            put("ok", false)
+                            put("message", "No active window accessible on screen.")
+                        }
+                    }
+                    val queries = params.optJSONArray("queries") ?: JSONArray()
+                    val partial = params.optBoolean("partial", true)
+                    var targetNode: AccessibilityNodeInfo? = null
+
+                    for (qIdx in 0 until queries.length()) {
+                        val query = queries.getString(qIdx)
+                        val hits = mutableListOf<AccessibilityNodeInfo>()
+                        findMatchingNodes(root, query, partial, hits)
+                        if (hits.isNotEmpty()) {
+                            targetNode = if (op == "find_input") {
+                                hits.firstOrNull { it.isEditable } ?: hits.first()
+                            } else if (params.optBoolean("skip_first_match_if_search_box", false) && hits.size > 1) {
+                                hits.firstOrNull { !it.isEditable } ?: hits[1]
+                            } else {
+                                hits.firstOrNull { it.isClickable } ?: hits.first()
+                            }
+                            break
+                        }
+                    }
+
+                    if (targetNode == null) {
+                        if (op == "find_click_optional") continue
+                        lastNodes = dumpInteractiveNodes()
+                        return JSONObject().apply {
+                            put("ok", false)
+                            put("message", "Element not visible on phone screen.")
+                            put("nodes", lastNodes)
+                        }
+                    }
+
+                    val ok = if (op == "find_input") {
+                        setNodeText(targetNode, params.optString("text"))
+                    } else {
+                        clickNodeOrAncestor(targetNode)
+                    }
+                    if (!ok && op != "find_click_optional") {
+                        return JSONObject().apply {
+                            put("ok", false)
+                            put("message", "Failed interacting with target element.")
+                        }
+                    }
+                    logs.add(op)
+                }
+            }
+        }
+
+        if (lastNodes.length() == 0) {
+            lastNodes = dumpInteractiveNodes()
+        }
+        return JSONObject().apply {
+            put("ok", true)
+            put("message", logs.joinToString(" -> ").ifEmpty { "Executed" })
+            put("nodes", lastNodes)
+        }
+    }
+}

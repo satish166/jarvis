@@ -6,12 +6,13 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import BaseTool
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_ollama import ChatOllama
 
@@ -114,10 +115,13 @@ class AIManager:
         user_text: str,
         history: list[ConversationTurn],
         runtime_context: str = "",
+        extra_system_note: str = "",
     ) -> list[BaseMessage]:
         system_content = JARVIS_SYSTEM_PROMPT
         if runtime_context.strip():
-            system_content = f"{JARVIS_SYSTEM_PROMPT}\n\n[VERIFIED_RUNTIME_CONTEXT]\n{runtime_context.strip()}"
+            system_content = f"{system_content}\n\n[VERIFIED_RUNTIME_CONTEXT]\n{runtime_context.strip()}"
+        if extra_system_note.strip():
+            system_content = f"{system_content}\n\n[MOBILE_AGENT_CONTEXT]\n{extra_system_note.strip()}"
 
         messages: list[BaseMessage] = [SystemMessage(content=system_content)]
         for turn in history:
@@ -237,12 +241,21 @@ class AIManager:
         runtime_context: str = "",
         on_token: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        extra_tools: Sequence[BaseTool] | None = None,
+        extra_system_note: str = "",
     ) -> AIResponse:
         """Generate a response using configured provider with resilient Gemini reroute & Ollama fallback."""
         started = time.monotonic()
-        messages = self._build_messages(user_text, history or [], runtime_context=runtime_context)
+        messages = self._build_messages(
+            user_text,
+            history or [],
+            runtime_context=runtime_context,
+            extra_system_note=extra_system_note,
+        )
         ui_actions: list[tuple[str, dict[str, Any]]] = []
         safe_tools = build_safe_tools(ui_action_sink=ui_actions, confirmation_setter=self._confirmation_setter)
+        if extra_tools:
+            safe_tools.extend(extra_tools)
 
         provider = (self._settings.ai_provider or "gemini").strip().lower()
         fallback_used = False

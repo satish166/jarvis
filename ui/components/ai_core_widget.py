@@ -1,4 +1,4 @@
-"""Animated central Tony Stark JARVIS AI Core widget (QPainter HUD)."""
+"""Animated holographic J.A.R.V.I.S. Liquid Plasma Iris & Orbital Arc Core widget."""
 
 from __future__ import annotations
 
@@ -10,7 +10,10 @@ from PySide6.QtGui import (
     QColor,
     QConicalGradient,
     QFont,
+    QFontMetricsF,
+    QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QRadialGradient,
@@ -21,43 +24,45 @@ from core.event_manager import AssistantState
 from ui.styles.theme import DISPLAY_FONT_FAMILY, MONO_FONT_FAMILY, HudPalette, get_palette
 
 
-def _build_fibonacci_sphere(count: int) -> list[tuple[float, float, float]]:
-    """Generate evenly distributed 3D unit sphere points once at startup."""
-    points: list[tuple[float, float, float]] = []
+def _build_iris_nodes(count: int) -> list[tuple[float, float, float]]:
+    """Distribute subtle constellation nodes along outer iris shell via golden angle."""
+    nodes: list[tuple[float, float, float]] = []
     golden_angle = math.pi * (3.0 - math.sqrt(5.0))
     for i in range(count):
-        y = 1.0 - (i / float(count - 1)) * 2.0
+        y = 1.0 - (i / float(max(1, count - 1))) * 2.0
         radius = math.sqrt(max(0.0, 1.0 - y * y))
         theta = golden_angle * i
         x = math.cos(theta) * radius
         z = math.sin(theta) * radius
-        points.append((x, y, z))
-    return points
+        # Bias outward toward iris rim so center wordmark stays razor-clean
+        radial_bias = 0.68 + 0.32 * (i % 3) / 2.0
+        nodes.append((x * radial_bias, y * radial_bias, z * radial_bias))
+    return nodes
 
 
 class AICoreWidget(QWidget):
-    """Layered holographic AI core with radar reticle, orbitals, and 3D particle sphere."""
-
-    _SPHERE_POINTS = _build_fibonacci_sphere(56)
+    """Iron Man / Stark glassmorphic AI Core with sleek tapered plasma arcs & sonar ripples."""
 
     def __init__(self, palette: HudPalette | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette or get_palette("cyan")
         self._state = AssistantState.IDLE
-        self._phase = 0.0
         self._animations_enabled = True
+        self._phase = 0.0
+        self._pulse = 0.0
+        self._nodes = _build_iris_nodes(32)
+        self._left_label = "GEMINI • READY"
+        self._right_label = "STANDBY"
+        self._turns = 0
         self._backdrop_cache: QPixmap | None = None
-        self._cached_key: tuple[int, int, str, str] | None = None
-        self._hud_meta_left = "NEURAL ENGINE"
-        self._hud_meta_right = "CPU/CLOUD HYBRID"
-        self._session_turns = 0
-        self.setMinimumSize(220, 170)
+        self._backdrop_key: tuple[int, int, str, str, str] | None = None
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumHeight(235)
 
     def set_hud_telemetry(self, left_label: str, right_label: str, turns: int) -> None:
-        self._hud_meta_left = left_label
-        self._hud_meta_right = right_label
-        self._session_turns = turns
+        self._left_label = left_label.upper()
+        self._right_label = right_label.upper()
+        self._turns = max(0, int(turns))
         self.update()
 
     def set_palette(self, palette: HudPalette) -> None:
@@ -66,9 +71,10 @@ class AICoreWidget(QWidget):
         self.update()
 
     def set_state(self, state: AssistantState) -> None:
-        self._state = state
-        self._backdrop_cache = None
-        self.update()
+        if state != self._state:
+            self._state = state
+            self._backdrop_cache = None
+            self.update()
 
     def state(self) -> AssistantState:
         return self._state
@@ -81,297 +87,352 @@ class AICoreWidget(QWidget):
         if not self._animations_enabled:
             return
         speed_map = {
-            AssistantState.IDLE: 1.0,
-            AssistantState.LISTENING: 1.85,
-            AssistantState.THINKING: 2.75,
-            AssistantState.SPEAKING: 2.25,
-            AssistantState.PAUSED: 0.35,
-            AssistantState.MUTED: 0.35,
+            AssistantState.IDLE: 0.72,
+            AssistantState.LISTENING: 1.55,
+            AssistantState.THINKING: 2.35,
+            AssistantState.SPEAKING: 1.95,
+            AssistantState.PAUSED: 0.25,
+            AssistantState.MUTED: 0.20,
         }
-        self._phase += dt * speed_map.get(self._state, 1.0)
+        speed = speed_map.get(self._state, 0.8)
+        self._phase = (self._phase + dt * speed) % (math.tau * 24.0)
+        self._pulse = (self._pulse + dt * (2.8 if self._state == AssistantState.SPEAKING else 1.5)) % math.tau
         self.update()
 
     def _state_colors(self) -> tuple[QColor, QColor]:
-        primary = QColor(self._palette.accent_primary)
-        secondary = QColor(self._palette.accent_secondary)
+        """Resolve plasma arc primary/secondary hues (Combat Crimson overrides core even in subtle states)."""
         is_combat = self._palette.name == "combat_red"
+        if is_combat:
+            if self._state in (AssistantState.PAUSED, AssistantState.MUTED):
+                return QColor("#B91C1C"), QColor("#7F1D1D")
+            return QColor(self._palette.accent_primary), QColor(self._palette.accent_secondary)
+
         if self._state == AssistantState.LISTENING:
-            if is_combat:
-                primary = QColor("#FF4563")
-                secondary = QColor("#FF9E00")
-            else:
-                primary = QColor("#00F5D4")
-                secondary = QColor(self._palette.accent_primary)
-        elif self._state == AssistantState.THINKING:
-            if is_combat:
-                primary = QColor("#FF6B00")
-                secondary = QColor("#FF2A4D")
-            else:
-                primary = QColor("#38B6FF")
-                secondary = QColor("#7B61FF")
-        elif self._state == AssistantState.SPEAKING:
-            if is_combat:
-                primary = QColor("#FF2A4D")
-                secondary = QColor("#FFB020")
-            else:
-                primary = QColor("#00F5A0")
-                secondary = QColor(self._palette.accent_primary)
-        elif self._state == AssistantState.PAUSED:
-            primary = QColor(self._palette.status_warn)
-        elif self._state == AssistantState.MUTED:
-            primary = QColor(self._palette.status_crit)
-        return primary, secondary
+            return QColor("#38F8D4"), QColor(self._palette.accent_primary)
+        if self._state == AssistantState.THINKING:
+            return QColor("#A855F7"), QColor("#38BDF8")
+        if self._state == AssistantState.SPEAKING:
+            return QColor(self._palette.accent_primary), QColor("#60A5FA")
+        if self._state == AssistantState.PAUSED:
+            return QColor("#F59E0B"), QColor("#92400E")
+        if self._state == AssistantState.MUTED:
+            return QColor("#F43F5E"), QColor("#881337")
+        return QColor(self._palette.accent_primary), QColor(self._palette.accent_secondary)
 
     def _ensure_backdrop(self, w: int, h: int, primary: QColor, secondary: QColor) -> QPixmap:
-        key = (w, h, self._palette.name, self._state.value)
-        if self._backdrop_cache is not None and self._cached_key == key:
+        key = (w, h, self._palette.name, primary.name(), secondary.name())
+        if self._backdrop_cache is not None and self._backdrop_key == key:
             return self._backdrop_cache
 
-        pixmap = QPixmap(max(1, w), max(1, h))
-        pixmap.fill(Qt.GlobalColor.transparent)
-        bp = QPainter(pixmap)
-        bp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pix = QPixmap(w, h)
+        pix.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        cx, cy = w * 0.5, h * 0.5
-        radius = min(float(w), float(h)) * 0.43
+        cx = w * 0.5
+        cy = h * 0.5
+        outer_r = min(w, h) * 0.48
 
-        aura = QRadialGradient(QPointF(cx, cy), radius * 1.25)
+        # Soft atmospheric plasma halo around orb (no harsh circle border)
+        glow = QRadialGradient(cx, cy, outer_r * 1.15)
         c0 = QColor(primary)
-        c0.setAlpha(68 if self._state in (AssistantState.LISTENING, AssistantState.SPEAKING) else 45)
+        c0.setAlpha(58 if self._state in (AssistantState.LISTENING, AssistantState.SPEAKING, AssistantState.THINKING) else 38)
         c1 = QColor(secondary)
         c1.setAlpha(20)
-        aura.setColorAt(0.0, c0)
-        aura.setColorAt(0.55, c1)
-        aura.setColorAt(1.0, QColor(0, 0, 0, 0))
-        bp.setBrush(aura)
-        bp.setPen(Qt.PenStyle.NoPen)
-        bp.drawEllipse(QPointF(cx, cy), radius * 1.25, radius * 1.25)
+        c2 = QColor(0, 0, 0, 0)
+        glow.setColorAt(0.0, c0)
+        glow.setColorAt(0.45, c1)
+        glow.setColorAt(1.0, c2)
+        p.setBrush(glow)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(cx, cy), outer_r * 1.15, outer_r * 1.15)
 
-        floor_rx = radius * 1.15
-        floor_ry = radius * 0.24
-        floor_cy = cy + radius * 0.62
-        floor_color = QColor(primary)
-        floor_color.setAlpha(55)
-        bp.setBrush(Qt.BrushStyle.NoBrush)
-        bp.setPen(QPen(floor_color, 1.0, Qt.PenStyle.DotLine))
-        bp.drawEllipse(QPointF(cx, floor_cy), floor_rx, floor_ry)
-        bp.drawEllipse(QPointF(cx, floor_cy), floor_rx * 0.72, floor_ry * 0.72)
+        # Ultra-clean precision orbital hairline + minimal 12-tick bezel
+        hair = QColor(primary)
+        hair.setAlpha(38)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(hair, 0.9))
+        p.drawEllipse(QPointF(cx, cy), outer_r * 0.94, outer_r * 0.94)
 
-        outer_r = radius * 1.0
-        tick_c = QColor(primary)
-        for deg in range(0, 360, 5):
-            rad = math.radians(deg)
-            is_major = deg % 30 == 0
-            tick_len = 8.0 if is_major else 3.5
-            r_in = outer_r - tick_len
-            tick_c.setAlpha(155 if is_major else 65)
-            bp.setPen(QPen(tick_c, 1.4 if is_major else 0.9))
-            bp.drawLine(
-                QPointF(cx + math.cos(rad) * r_in, cy + math.sin(rad) * r_in),
-                QPointF(cx + math.cos(rad) * outer_r, cy + math.sin(rad) * outer_r),
+        inner_hair = QColor(secondary)
+        inner_hair.setAlpha(32)
+        p.setPen(QPen(inner_hair, 0.8))
+        p.drawEllipse(QPointF(cx, cy), outer_r * 0.62, outer_r * 0.62)
+
+        tick_major = QColor(primary)
+        tick_major.setAlpha(90)
+        tick_minor = QColor(primary)
+        tick_minor.setAlpha(32)
+        for i in range(48):
+            ang = i * (math.tau / 48.0)
+            is_cardinal = i % 12 == 0
+            is_major = i % 4 == 0
+            r1 = outer_r * (0.94 if is_major else 0.955)
+            r2 = outer_r * (1.005 if is_cardinal else (0.985 if is_major else 0.972))
+            p.setPen(QPen(tick_major if is_major else tick_minor, 1.4 if is_cardinal else 0.8))
+            p.drawLine(
+                QPointF(cx + math.cos(ang) * r1, cy + math.sin(ang) * r1),
+                QPointF(cx + math.cos(ang) * r2, cy + math.sin(ang) * r2),
             )
 
-        bp.end()
-        self._backdrop_cache = pixmap
-        self._cached_key = key
-        return pixmap
+        p.end()
+        self._backdrop_cache = pix
+        self._backdrop_key = key
+        return pix
+
+    def _draw_tapered_arc(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        radius: float,
+        start_deg: float,
+        span_deg: float,
+        width: float,
+        head_color: QColor,
+        tail_color: QColor,
+        clockwise: bool = True,
+    ) -> None:
+        """Draw a luminous glassmorphic plasma arc with glowing comet head."""
+        rect = QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+
+        # Soft outer bloom behind arc
+        bloom_c = QColor(head_color)
+        bloom_c.setAlpha(46)
+        painter.setPen(QPen(bloom_c, width + 5.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawArc(rect, int(start_deg * 16), int(span_deg * 16))
+
+        # Conical gradient along arc length from bright head -> translucent tail
+        head_angle = start_deg + span_deg if not clockwise else start_deg
+        grad = QConicalGradient(QPointF(cx, cy), head_angle)
+        c_head = QColor(head_color)
+        c_head.setAlpha(240)
+        c_mid = QColor(tail_color)
+        c_mid.setAlpha(155)
+        c_tail = QColor(tail_color)
+        c_tail.setAlpha(18)
+        if clockwise:
+            grad.setColorAt(0.0, c_head)
+            grad.setColorAt(0.22, c_mid)
+            grad.setColorAt(0.65, c_tail)
+            grad.setColorAt(1.0, c_head)
+        else:
+            grad.setColorAt(0.0, c_head)
+            grad.setColorAt(0.35, c_tail)
+            grad.setColorAt(0.78, c_mid)
+            grad.setColorAt(1.0, c_head)
+
+        painter.setPen(QPen(QBrush(grad), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawArc(rect, int(start_deg * 16), int(span_deg * 16))
+
+        # Bright specular plasma node at leading tip
+        tip_deg = start_deg if clockwise else (start_deg + span_deg)
+        tip_rad = math.radians(-tip_deg)
+        tx = cx + math.cos(tip_rad) * radius
+        ty = cy + math.sin(tip_rad) * radius
+        tip_glow = QRadialGradient(tx, ty, width * 2.2)
+        white_core = QColor(245, 252, 255, 235)
+        halo_c = QColor(head_color)
+        halo_c.setAlpha(0)
+        tip_glow.setColorAt(0.0, white_core)
+        tip_glow.setColorAt(0.45, c_head)
+        tip_glow.setColorAt(1.0, halo_c)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(tip_glow)
+        painter.drawEllipse(QPointF(tx, ty), width * 2.2, width * 2.2)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-        iw, ih = self.width(), self.height()
-        w, h = float(iw), float(ih)
-        cx, cy = w * 0.5, h * 0.5
-        radius = min(w, h) * 0.43
+        w = float(self.width())
+        h = float(self.height())
+        cx = w * 0.5
+        cy = h * 0.5
+        outer_r = min(w, h) * 0.45
+        if outer_r < 32:
+            return
 
         primary, secondary = self._state_colors()
-        breath = 1.0 + 0.035 * math.sin(self._phase * 2.2)
+        breath = 0.5 + 0.5 * math.sin(self._pulse)
         if self._state == AssistantState.SPEAKING:
-            breath = 1.0 + 0.065 * math.sin(self._phase * 5.0)
+            breath_scale = 1.0 + 0.042 * math.sin(self._pulse * 2.2)
         elif self._state == AssistantState.LISTENING:
-            breath = 1.0 + 0.05 * math.sin(self._phase * 3.4)
+            breath_scale = 1.0 + 0.032 * math.sin(self._pulse * 1.5)
+        elif self._state == AssistantState.THINKING:
+            breath_scale = 1.0 + 0.020 * math.sin(self._pulse * 2.5)
+        else:
+            breath_scale = 1.0 + 0.015 * math.sin(self._pulse)
 
-        # 1-3. Cached atmospheric aura, perspective floor ring, and degree tick ring
-        painter.drawPixmap(0, 0, self._ensure_backdrop(iw, ih, primary, secondary))
-        outer_r = radius * 1.0
+        # 1. Atmospheric plasma backdrop + crisp bezel
+        backdrop = self._ensure_backdrop(int(w), int(h), primary, secondary)
+        painter.drawPixmap(0, 0, backdrop)
 
-        # Conical radar sweep beam inside outer reticle (Ref 2)
-        radar_angle = (self._phase * (32.0 if self._state == AssistantState.IDLE else 68.0)) % 360.0
-        sweep_grad = QConicalGradient(QPointF(cx, cy), -radar_angle)
-        sweep_lead = QColor(primary)
-        sweep_lead.setAlpha(58 if self._state != AssistantState.IDLE else 30)
-        sweep_fade = QColor(primary)
-        sweep_fade.setAlpha(0)
-        sweep_grad.setColorAt(0.0, sweep_lead)
-        sweep_grad.setColorAt(0.14, sweep_fade)
-        sweep_grad.setColorAt(1.0, sweep_fade)
-        painter.setBrush(QBrush(sweep_grad))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawPie(
-            QRectF(cx - outer_r * 0.94, cy - outer_r * 0.94, outer_r * 1.88, outer_r * 1.88),
-            int(-radar_angle * 16),
-            50 * 16,
+        # 2. Outward sonar pulse ripples during active voice/thinking states
+        if self._state in (AssistantState.LISTENING, AssistantState.SPEAKING, AssistantState.THINKING):
+            ripple_count = 2
+            for idx in range(ripple_count):
+                prog = ((self._phase * 0.36) + idx * (1.0 / ripple_count)) % 1.0
+                rr = outer_r * (0.60 + prog * 0.44)
+                alpha = int((1.0 - prog) * (120 if self._state == AssistantState.SPEAKING else 95))
+                rc = QColor(primary if idx % 2 == 0 else secondary)
+                rc.setAlpha(max(0, alpha))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(rc, 1.35))
+                painter.drawEllipse(QPointF(cx, cy), rr, rr)
+
+        # 3. Thin rotating dashed telemetry guide ring
+        painter.save()
+        painter.translate(cx, cy)
+        painter.rotate(math.degrees(self._phase * 0.28))
+        dash_c = QColor(secondary)
+        dash_c.setAlpha(72)
+        painter.setPen(QPen(dash_c, 1.0, Qt.PenStyle.DashLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        dash_r = outer_r * 0.87
+        painter.drawEllipse(QPointF(0.0, 0.0), dash_r, dash_r)
+        painter.restore()
+
+        # 4. Three Sleek Tapered Orbiting Plasma Arcs (Stark Liquid Iris)
+        deg1 = (self._phase * 48.0) % 360.0
+        deg2 = (-self._phase * 64.0 + 135.0) % 360.0
+        deg3 = (self._phase * 92.0 + 240.0) % 360.0
+
+        self._draw_tapered_arc(
+            painter, cx, cy, outer_r * 0.82 * breath_scale,
+            start_deg=deg1, span_deg=118.0, width=3.4,
+            head_color=primary, tail_color=secondary, clockwise=True,
+        )
+        self._draw_tapered_arc(
+            painter, cx, cy, outer_r * 0.72,
+            start_deg=deg2, span_deg=-132.0, width=2.8,
+            head_color=secondary, tail_color=primary, clockwise=False,
+        )
+        self._draw_tapered_arc(
+            painter, cx, cy, outer_r * 0.61 * (2.0 - breath_scale),
+            start_deg=deg3, span_deg=96.0, width=2.2,
+            head_color=primary, tail_color=secondary, clockwise=True,
         )
 
-        # Multi-pass Stark Arc Reactor turbine ring & counter-rotating HUD arcs
-        rot1 = (self._phase * 22.0) % 360.0
-        rot2 = (-self._phase * 34.0) % 360.0
-        arc_rect1 = QRectF(cx - outer_r * 0.92, cy - outer_r * 0.92, outer_r * 1.84, outer_r * 1.84)
-        for width_px, alpha in ((5.5, 42), (2.2, 195)):
-            arc_c1 = QColor(primary)
-            arc_c1.setAlpha(alpha)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(arc_c1, width_px, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
-            for start in (0, 90, 180, 270):
-                painter.drawArc(arc_rect1, int((start + rot1) * 16), 44 * 16)
-
-        arc_rect2 = QRectF(cx - outer_r * 0.78, cy - outer_r * 0.78, outer_r * 1.56, outer_r * 1.56)
-        arc_c2 = QColor(secondary)
-        arc_c2.setAlpha(175)
-        painter.setPen(QPen(arc_c2, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
-        for start in (25, 145, 265):
-            painter.drawArc(arc_rect2, int((start + rot2) * 16), 62 * 16)
-
-        # Inner 6-blade Arc Reactor ring
-        turbine_r = outer_r * 0.68
-        turb_rect = QRectF(cx - turbine_r, cy - turbine_r, turbine_r * 2.0, turbine_r * 2.0)
-        turb_c = QColor(primary)
-        turb_c.setAlpha(110)
-        painter.setPen(QPen(turb_c, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
-        turb_rot = (self._phase * 14.0) % 360.0
-        for blade in range(6):
-            painter.drawArc(turb_rect, int((blade * 60 + turb_rot) * 16), 34 * 16)
-
-        # 4. Tilted holographic elliptical orbits (Ref 1)
-        for tilt, speed_mult, alpha in ((-24.0, 0.9, 105), (26.0, -1.25, 85)):
-            painter.save()
-            painter.translate(cx, cy)
-            painter.rotate(tilt)
-            orbit_c = QColor(primary)
-            orbit_c.setAlpha(alpha)
-            painter.setPen(QPen(orbit_c, 1.0))
-            rx, ry = radius * 1.12, radius * 0.34
-            painter.drawEllipse(QPointF(0, 0), rx, ry)
-            angle = self._phase * speed_mult
-            nx = math.cos(angle) * rx
-            ny = math.sin(angle) * ry
-            painter.setBrush(QColor("#FFFFFF"))
+        # 5. Subtle slow-orbiting constellation particles in the iris halo
+        cos_y = math.cos(self._phase * 0.42)
+        sin_y = math.sin(self._phase * 0.42)
+        cos_x = math.cos(0.32)
+        sin_x = math.sin(0.32)
+        iris_r = outer_r * 0.50 * breath_scale
+        for px, py, pz in self._nodes:
+            rx = px * cos_y + pz * sin_y
+            rz = -px * sin_y + pz * cos_y
+            ry = py * cos_x - rz * sin_x
+            fz = py * sin_x + rz * cos_x
+            sx = cx + rx * iris_r
+            sy = cy + ry * iris_r
+            depth = max(0.25, (fz + 1.15) * 0.45)
+            dot_c = QColor(primary if fz >= 0 else secondary)
+            dot_c.setAlpha(int(40 + 115 * depth))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QPointF(nx, ny), 3.0, 3.0)
-            painter.restore()
-
-        # 5. Inner glowing 3D Fibonacci neural sphere (Ref 1)
-        sphere_r = radius * 0.62 * breath
-        sphere_ring = QColor(primary)
-        sphere_ring.setAlpha(135)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(sphere_ring, 1.6))
-        painter.drawEllipse(QPointF(cx, cy), sphere_r, sphere_r)
-
-        # Active state pulse ring
-        if self._state in (AssistantState.LISTENING, AssistantState.THINKING, AssistantState.SPEAKING):
-            pulse_prog = (self._phase * 0.55) % 1.0
-            pulse_r = sphere_r + pulse_prog * (radius * 0.36)
-            pulse_c = QColor(primary)
-            pulse_c.setAlpha(int((1.0 - pulse_prog) * 160))
-            painter.setPen(QPen(pulse_c, 1.8))
-            painter.drawEllipse(QPointF(cx, cy), pulse_r, pulse_r)
-
-        # Rotate & project 3D sphere constellation dots
-        yaw = self._phase * 0.55
-        pitch = 0.38 * math.sin(self._phase * 0.32)
-        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-        cos_p, sin_p = math.cos(pitch), math.sin(pitch)
-
-        projected: list[tuple[float, float, float]] = []
-        for x, y, z in self._SPHERE_POINTS:
-            # Y-axis rotation
-            rx = x * cos_y + z * sin_y
-            rz = -x * sin_y + z * cos_y
-            # X-axis tilt
-            ry = y * cos_p - rz * sin_p
-            fz = y * sin_p + rz * cos_p
-            sx = cx + rx * sphere_r * 0.94
-            sy = cy + ry * sphere_r * 0.94
-            projected.append((sx, sy, fz))
-
-        # Sparse wireframe mesh lines on front hemisphere
-        line_c = QColor(primary)
-        for i in range(0, len(projected), 2):
-            x1, y1, z1 = projected[i]
-            if z1 < -0.1:
-                continue
-            for j in range(i + 1, min(i + 7, len(projected))):
-                x2, y2, z2 = projected[j]
-                if z2 < -0.1:
-                    continue
-                dist_sq = (x1 - x2) ** 2 + (y1 - y2) ** 2
-                if dist_sq < (sphere_r * 0.55) ** 2:
-                    line_c.setAlpha(int(48 * ((z1 + z2) * 0.5 + 1.0) * 0.5))
-                    painter.setPen(QPen(line_c, 0.8))
-                    painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
-
-        for sx, sy, fz in projected:
-            depth = (fz + 1.0) * 0.5  # [0, 1]
-            dot_c = QColor("#FFFFFF" if depth > 0.78 else primary)
-            dot_c.setAlpha(int(45 + 200 * depth))
             painter.setBrush(dot_c)
-            painter.setPen(Qt.PenStyle.NoPen)
-            dot_r = 1.1 + 1.9 * depth
-            painter.drawEllipse(QPointF(sx, sy), dot_r, dot_r)
+            dot_sz = 1.1 + 1.3 * depth
+            painter.drawEllipse(QPointF(sx, sy), dot_sz, dot_sz)
 
-        # 6. Dark frosted core medallion behind typography for crystal contrast
-        c_deep = QColor(self._palette.bg_deep)
-        c_deep.setAlpha(215)
-        c_mid = QColor(self._palette.bg_mid)
-        c_mid.setAlpha(155)
-        c_clear = QColor(self._palette.bg_mid)
-        c_clear.setAlpha(0)
-        medallion = QRadialGradient(QPointF(cx, cy), sphere_r * 0.62)
-        medallion.setColorAt(0.0, c_deep)
-        medallion.setColorAt(0.75, c_mid)
-        medallion.setColorAt(1.0, c_clear)
-        painter.setBrush(medallion)
-        painter.drawEllipse(QPointF(cx, cy), sphere_r * 0.62, sphere_r * 0.62)
+        # 6. Frosted 3D Fresnel Obsidian Glass Lens Core
+        lens_r = outer_r * 0.47 * breath_scale
+        lens_grad = QRadialGradient(cx - lens_r * 0.24, cy - lens_r * 0.28, lens_r * 1.25)
+        hi = QColor(primary)
+        hi.setAlpha(68 + int(34 * breath))
+        mid_dark = QColor(10, 18, 34, 232)
+        rim_tint = QColor(secondary)
+        rim_tint.setAlpha(75)
+        lens_grad.setColorAt(0.0, hi)
+        lens_grad.setColorAt(0.45, mid_dark)
+        lens_grad.setColorAt(0.90, QColor(6, 11, 22, 245))
+        lens_grad.setColorAt(1.0, rim_tint)
+        painter.setBrush(lens_grad)
+        rim_pen = QColor(primary)
+        rim_pen.setAlpha(160)
+        painter.setPen(QPen(rim_pen, 1.4))
+        painter.drawEllipse(QPointF(cx, cy), lens_r, lens_r)
 
-        # Core title + state readout
-        title_font = QFont(DISPLAY_FONT_FAMILY.split(",")[0].strip(), max(13, int(radius * 0.16)), QFont.Weight.Bold)
-        title_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 4.0)
+        # Crisp top glass specular sheen arc
+        sheen_rect = QRectF(cx - lens_r * 0.84, cy - lens_r * 0.84, lens_r * 1.68, lens_r * 1.68)
+        sheen_grad = QLinearGradient(cx, cy - lens_r, cx, cy)
+        sheen_grad.setColorAt(0.0, QColor(255, 255, 255, 85))
+        sheen_grad.setColorAt(0.6, QColor(255, 255, 255, 0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QBrush(sheen_grad), 1.4))
+        painter.drawArc(sheen_rect, 45 * 16, 90 * 16)
+
+        # 7. Crisp Centered Wordmark ("J A R V I S") & Sleek Status Pill
+        font_family = DISPLAY_FONT_FAMILY.split(",")[0].strip()
+        title_size = max(12, int(lens_r * 0.27))
+        title_font = QFont(font_family, title_size, QFont.Weight.Bold)
+        title_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(3.5, lens_r * 0.09))
         painter.setFont(title_font)
-        painter.setPen(QColor("#FFFFFF"))
+
+        # Subtle glowing shadow pass + razor-crisp foreground wordmark
+        glow_txt = QColor(primary)
+        glow_txt.setAlpha(90)
+        painter.setPen(glow_txt)
         painter.drawText(
-            QRectF(cx - radius * 1.1, cy - 24, radius * 2.2, 28),
+            QRectF(cx - lens_r, cy - title_size * 1.25 + 1.0, lens_r * 2.0, title_size * 1.7),
+            Qt.AlignmentFlag.AlignCenter,
+            "JARVIS",
+        )
+        painter.setPen(QColor("#F4FAFF"))
+        painter.drawText(
+            QRectF(cx - lens_r, cy - title_size * 1.25, lens_r * 2.0, title_size * 1.7),
             Qt.AlignmentFlag.AlignCenter,
             "JARVIS",
         )
 
-        sub_font = QFont(MONO_FONT_FAMILY.split(",")[0].strip(), max(7, int(radius * 0.085)), QFont.Weight.Bold)
-        sub_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.2)
-        painter.setFont(sub_font)
-        painter.setPen(primary)
-        painter.drawText(
-            QRectF(cx - radius * 1.1, cy + 4, radius * 2.2, 20),
-            Qt.AlignmentFlag.AlignCenter,
-            f"AI CORE • {self._state.value}",
-        )
+        # Sleek capsule badge inside lower iris showing live state (or COMBAT)
+        mono_family = MONO_FONT_FAMILY.split(",")[0].strip()
+        badge_font = QFont(mono_family, max(8, int(lens_r * 0.125)), QFont.Weight.DemiBold)
+        badge_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.4)
+        painter.setFont(badge_font)
+        state_text = self._state.value
+        if self._palette.name == "combat_red" and self._state == AssistantState.IDLE:
+            state_text = "COMBAT ACTIVE"
+        fm = QFontMetricsF(badge_font)
+        pill_w = max(78.0, fm.horizontalAdvance(state_text) + 22.0)
+        pill_h = max(18.0, fm.height() + 6.0)
+        pill_rect = QRectF(cx - pill_w * 0.5, cy + lens_r * 0.16, pill_w, pill_h)
 
-        # Corner holographic micro-readouts inside AI chamber (Ref 1 + Ref 2)
-        if w >= 360 and h >= 220:
-            hud_font = QFont(MONO_FONT_FAMILY.split(",")[0].strip(), 8)
-            painter.setFont(hud_font)
-            muted_c = QColor(self._palette.text_muted)
-            painter.setPen(muted_c)
-            painter.drawText(QRectF(8, 4, 170, 16), Qt.AlignmentFlag.AlignLeft, self._hud_meta_left)
-            painter.drawText(QRectF(w - 178, 4, 170, 16), Qt.AlignmentFlag.AlignRight, self._hud_meta_right)
-            painter.drawText(
-                QRectF(8, h - 18, 150, 16),
-                Qt.AlignmentFlag.AlignLeft,
-                f"SESSION TURNS: {self._session_turns}",
-            )
-            painter.drawText(
-                QRectF(w - 158, h - 18, 150, 16),
-                Qt.AlignmentFlag.AlignRight,
-                f"MODE: {self._state.value}",
-            )
+        pill_bg = QColor(primary)
+        pill_bg.setAlpha(34)
+        pill_border = QColor(primary)
+        pill_border.setAlpha(155)
+        painter.setBrush(pill_bg)
+        painter.setPen(QPen(pill_border, 1.0))
+        pill_path = QPainterPath()
+        pill_path.addRoundedRect(pill_rect, pill_h * 0.5, pill_h * 0.5)
+        painter.drawPath(pill_path)
+
+        painter.setPen(QColor(primary))
+        painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, state_text)
+
+        # 8. Flanking Subtle Floating Wing Telemetry (stays neutral cyan/slate even when Core is Combat Red)
+        if w >= 420:
+            wing_font = QFont(mono_family, 8, QFont.Weight.DemiBold)
+            painter.setFont(wing_font)
+            wing_c = QColor("#8DA9C4")
+            wing_c.setAlpha(185)
+            wing_accent = QColor("#38BDF8") if self._palette.name == "combat_red" else QColor(primary)
+            wing_accent.setAlpha(205)
+
+            left_x = cx - outer_r - 125.0
+            if left_x >= 12.0:
+                painter.setPen(wing_c)
+                painter.drawText(QRectF(12.0, cy - 16.0, cx - outer_r - 28.0, 14.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "NEURAL CORE")
+                painter.setPen(wing_accent)
+                painter.drawText(QRectF(12.0, cy + 1.0, cx - outer_r - 28.0, 14.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self._left_label[:22])
+
+            right_start = cx + outer_r + 16.0
+            right_w = w - right_start - 12.0
+            if right_w >= 95.0:
+                painter.setPen(wing_c)
+                painter.drawText(QRectF(right_start, cy - 16.0, right_w, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"TURNS {self._turns:02d}")
+                painter.setPen(wing_accent)
+                painter.drawText(QRectF(right_start, cy + 1.0, right_w, 14.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._right_label[:22])

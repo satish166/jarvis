@@ -1,4 +1,4 @@
-"""Bottom HUD dock: command history chips, voice activation pill, and quick actions."""
+"""Sleek Obsidian Glass bottom command history, floating voice pill, and quick actions."""
 
 from __future__ import annotations
 
@@ -12,13 +12,13 @@ from ui.styles.theme import DISPLAY_FONT_FAMILY, MONO_FONT_FAMILY, HudPalette, g
 
 
 class _SignalRail(QWidget):
-    """Horizontal glowing HUD dotted signal line flanking the voice dock (Ref 1)."""
+    """Minimal tapered harmonic dot rail flanking the center voice capsule."""
 
     def __init__(self, palette: HudPalette, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
-        self.setMinimumWidth(24)
-        self.setFixedHeight(16)
+        self.setFixedHeight(20)
+        self.setMinimumWidth(40)
 
     def set_palette(self, palette: HudPalette) -> None:
         self._palette = palette
@@ -28,21 +28,27 @@ class _SignalRail(QWidget):
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        mid_y = self.height() * 0.5
-        c = QColor(self._palette.accent_primary)
-        c.setAlpha(75)
-        painter.setPen(QPen(c, 1.0))
-        painter.drawLine(QPointF(2, mid_y), QPointF(self.width() - 2, mid_y))
-        dot_c = QColor(self._palette.accent_primary)
-        dot_c.setAlpha(165)
-        painter.setBrush(dot_c)
-        painter.setPen(Qt.PenStyle.NoPen)
-        for x in range(8, max(8, self.width() - 4), 14):
-            painter.drawEllipse(QPointF(float(x), mid_y), 1.6, 1.6)
+        w = float(self.width())
+        cy = self.height() * 0.5
+
+        base = QColor(self._palette.accent_primary)
+        base.setAlpha(45)
+        painter.setPen(QPen(base, 1.0))
+        painter.drawLine(QPointF(4.0, cy), QPointF(w - 4.0, cy))
+
+        dot_count = max(5, int(w // 15))
+        step = (w - 16.0) / float(max(1, dot_count - 1))
+        for i in range(dot_count):
+            x = 8.0 + i * step
+            c = QColor(self._palette.accent_primary if i % 2 == 0 else self._palette.accent_secondary)
+            c.setAlpha(70 if i % 3 else 160)
+            painter.setBrush(c)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QPointF(x, cy), 1.8 if i % 3 else 2.4, 1.8 if i % 3 else 2.4)
 
 
 class BottomDock(HudPanel):
-    """Bottom command dock inspired by JARVIS Command Center & Iron Man HUD."""
+    """Sleek floating Obsidian Glass bottom control dock."""
 
     history_clicked = Signal(str)
     voice_pill_clicked = Signal()
@@ -54,17 +60,16 @@ class BottomDock(HudPanel):
         palette: HudPalette | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(title="", badge="", palette=palette, chamfer=10, parent=parent)
+        super().__init__(title="", badge="", palette=palette, parent=parent)
         self._palette = palette or get_palette("cyan")
         self._settings = settings
-        self.setFixedHeight(68)
-        self._root_layout.setContentsMargins(14, 8, 14, 8)
+        self.setFixedHeight(58)
+        self._root_layout.setContentsMargins(14, 6, 14, 6)
 
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(10)
 
-        # Left: Recent command history chips
         hist_lbl = QLabel("HISTORY:")
         hist_lbl.setStyleSheet(
             f"font-family: {DISPLAY_FONT_FAMILY}; font-size: 10px; font-weight: 700; "
@@ -81,13 +86,13 @@ class BottomDock(HudPanel):
 
         row.addStretch(1)
 
-        # Center: Glowing TALK TO JARVIS pill flanked by dotted signal rails (Ref 1)
+        # Center glowing pill button flanked by minimalist signal rails
         self._rail_left = _SignalRail(self._palette)
         self._voice_btn = QPushButton()
         self._voice_btn.setObjectName("PrimaryHudButton")
         self._voice_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._voice_btn.setMinimumWidth(220)
-        self._voice_btn.setFixedHeight(36)
+        self._voice_btn.setFixedHeight(34)
         self._voice_btn.clicked.connect(self.voice_pill_clicked.emit)
         self._rail_right = _SignalRail(self._palette)
         row.addWidget(self._rail_left, 1)
@@ -96,8 +101,8 @@ class BottomDock(HudPanel):
 
         row.addStretch(1)
 
-        # Right: Quick Actions
         for action_id, label, tooltip in (
+            ("mobile", "PHONE", "Connect your Android phone (Mobile HUD URL, PIN & Accessibility/ADB)"),
             ("scan", "SYS SCAN", "Re-scan host hardware & Ollama capabilities"),
             ("commands", "COMMANDS", "Create or edit custom voice/text commands"),
             ("mute", "MIC MUTE", "Toggle microphone mute state (Ctrl+M)"),
@@ -108,7 +113,10 @@ class BottomDock(HudPanel):
             btn = QPushButton(label)
             btn.setToolTip(tooltip)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(f"font-family: {MONO_FONT_FAMILY}; font-size: 10px; padding: 6px 9px;")
+            btn.setFixedHeight(28)
+            btn.setStyleSheet(
+                f"font-family: {MONO_FONT_FAMILY}; font-size: 10px; padding: 4px 10px; border-radius: 9px;"
+            )
             btn.clicked.connect(lambda _c=False, a=action_id: self.quick_action_triggered.emit(a))
             row.addWidget(btn)
 

@@ -35,79 +35,79 @@ class HudPalette:
 PALETTES: dict[str, HudPalette] = {
     "cyan": HudPalette(
         name="cyan",
-        bg_deep="#030812",
-        bg_mid="#071528",
-        bg_panel="rgba(7, 20, 38, 195)",
-        bg_panel_alt="rgba(9, 27, 50, 215)",
-        accent_primary="#00E5FF",
-        accent_secondary="#1E90FF",
-        accent_soft="rgba(0, 229, 255, 36)",
-        border_subtle="rgba(0, 229, 255, 62)",
-        border_bright="#00E5FF",
-        glow_rgba="rgba(0, 229, 255, 110)",
-        status_ok="#00F5A0",
-        status_warn="#FFB020",
-        status_crit="#FF4D6D",
-        text_primary="#EAF8FF",
-        text_secondary="#8EB8D4",
-        text_muted="#4F7796",
+        bg_deep="#050811",
+        bg_mid="#0B1426",
+        bg_panel="rgba(13, 21, 38, 178)",
+        bg_panel_alt="rgba(18, 29, 52, 205)",
+        accent_primary="#22E6FF",
+        accent_secondary="#3B82F6",
+        accent_soft="rgba(34, 230, 255, 28)",
+        border_subtle="rgba(130, 210, 255, 36)",
+        border_bright="#22E6FF",
+        glow_rgba="rgba(34, 230, 255, 95)",
+        status_ok="#10F4A0",
+        status_warn="#FFB830",
+        status_crit="#FF3B66",
+        text_primary="#F1F7FF",
+        text_secondary="#97B2CE",
+        text_muted="#556F8E",
     ),
     "electric_blue": HudPalette(
         name="electric_blue",
-        bg_deep="#030714",
-        bg_mid="#08142F",
-        bg_panel="rgba(8, 19, 44, 195)",
-        bg_panel_alt="rgba(12, 27, 60, 215)",
-        accent_primary="#38B6FF",
-        accent_secondary="#0066FF",
-        accent_soft="rgba(56, 182, 255, 38)",
-        border_subtle="rgba(56, 182, 255, 65)",
-        border_bright="#38B6FF",
-        glow_rgba="rgba(56, 182, 255, 115)",
-        status_ok="#00F5A0",
-        status_warn="#FFB020",
-        status_crit="#FF4D6D",
-        text_primary="#ECF5FF",
-        text_secondary="#8FB3DB",
-        text_muted="#4E6F96",
+        bg_deep="#050714",
+        bg_mid="#0C1734",
+        bg_panel="rgba(14, 22, 46, 178)",
+        bg_panel_alt="rgba(20, 32, 64, 205)",
+        accent_primary="#52B6FF",
+        accent_secondary="#2563EB",
+        accent_soft="rgba(82, 182, 255, 30)",
+        border_subtle="rgba(130, 185, 255, 38)",
+        border_bright="#52B6FF",
+        glow_rgba="rgba(82, 182, 255, 100)",
+        status_ok="#10F4A0",
+        status_warn="#FFB830",
+        status_crit="#FF3B66",
+        text_primary="#F2F6FF",
+        text_secondary="#95B0D8",
+        text_muted="#546D94",
     ),
     "emerald": HudPalette(
         name="emerald",
-        bg_deep="#030D10",
-        bg_mid="#062026",
-        bg_panel="rgba(6, 26, 32, 195)",
-        bg_panel_alt="rgba(9, 34, 42, 215)",
-        accent_primary="#00F5B8",
-        accent_secondary="#00B8D9",
-        accent_soft="rgba(0, 245, 184, 34)",
-        border_subtle="rgba(0, 245, 184, 60)",
-        border_bright="#00F5B8",
-        glow_rgba="rgba(0, 245, 184, 105)",
-        status_ok="#00F5A0",
-        status_warn="#FFB020",
-        status_crit="#FF4D6D",
-        text_primary="#E9FFF9",
-        text_secondary="#87C9BA",
-        text_muted="#4B8076",
+        bg_deep="#040D10",
+        bg_mid="#092126",
+        bg_panel="rgba(10, 28, 34, 178)",
+        bg_panel_alt="rgba(15, 38, 46, 205)",
+        accent_primary="#14F1B8",
+        accent_secondary="#06B6D4",
+        accent_soft="rgba(20, 241, 184, 28)",
+        border_subtle="rgba(120, 240, 205, 36)",
+        border_bright="#14F1B8",
+        glow_rgba="rgba(20, 241, 184, 95)",
+        status_ok="#10F4A0",
+        status_warn="#FFB830",
+        status_crit="#FF3B66",
+        text_primary="#EEFFF9",
+        text_secondary="#8EC7B9",
+        text_muted="#4F7D74",
     ),
     "combat_red": HudPalette(
         name="combat_red",
-        bg_deep="#110306",
-        bg_mid="#28070E",
-        bg_panel="rgba(34, 7, 13, 200)",
-        bg_panel_alt="rgba(48, 10, 18, 220)",
+        bg_deep="#0A0408",
+        bg_mid="#1F070E",
+        bg_panel="rgba(28, 10, 16, 185)",
+        bg_panel_alt="rgba(42, 14, 22, 210)",
         accent_primary="#FF2A4D",
         accent_secondary="#FF6B00",
-        accent_soft="rgba(255, 42, 77, 42)",
-        border_subtle="rgba(255, 42, 77, 78)",
+        accent_soft="rgba(255, 42, 77, 36)",
+        border_subtle="rgba(255, 70, 95, 55)",
         border_bright="#FF2A4D",
-        glow_rgba="rgba(255, 42, 77, 130)",
-        status_ok="#00F5A0",
-        status_warn="#FFB020",
+        glow_rgba="rgba(255, 42, 77, 135)",
+        status_ok="#10F4A0",
+        status_warn="#FFB830",
         status_crit="#FF2A4D",
-        text_primary="#FFECEF",
-        text_secondary="#E094A2",
-        text_muted="#8A4B57",
+        text_primary="#FFF0F3",
+        text_secondary="#D89AA8",
+        text_muted="#8A5260",
     ),
 }
 
@@ -154,11 +154,11 @@ def build_stylesheet(palette: HudPalette) -> str:
     }}
 
     QLabel#HudSectionTitle {{
-        color: {palette.accent_primary};
+        color: {palette.text_primary};
         font-family: {DISPLAY_FONT_FAMILY};
-        font-size: 11px;
+        font-size: 10.5px;
         font-weight: 700;
-        letter-spacing: 2px;
+        letter-spacing: 1.8px;
     }}
 
     QLabel#HudMono {{
@@ -188,50 +188,59 @@ def build_stylesheet(palette: HudPalette) -> str:
     }}
 
     QPushButton {{
-        background-color: {palette.bg_panel};
+        background-color: rgba(18, 28, 48, 165);
         color: {palette.text_primary};
         border: 1px solid {palette.border_subtle};
-        border-radius: 8px;
+        border-radius: 10px;
         padding: 6px 12px;
-        font-size: 12px;
+        font-size: 11.5px;
         font-weight: 600;
     }}
 
     QPushButton:hover {{
-        background-color: {a36};
+        background-color: {a28};
         border: 1px solid {palette.accent_primary};
         color: #FFFFFF;
     }}
 
     QPushButton:pressed {{
-        background-color: {a68};
+        background-color: {a48};
     }}
 
     QPushButton:disabled {{
-        background-color: rgba(12, 24, 40, 120);
+        background-color: rgba(12, 20, 34, 110);
         color: {palette.text_muted};
-        border: 1px solid rgba(79, 119, 150, 50);
+        border: 1px solid rgba(100, 125, 160, 35);
     }}
 
     QPushButton#PrimaryHudButton {{
-        background-color: {a36};
+        background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+            stop:0 {a48}, stop:1 rgba(59, 130, 246, 70));
         border: 1px solid {palette.accent_primary};
-        color: {palette.accent_primary};
+        border-radius: 12px;
+        color: #FFFFFF;
         font-family: {DISPLAY_FONT_FAMILY};
         font-weight: 700;
         letter-spacing: 1px;
     }}
 
     QPushButton#PrimaryHudButton:hover {{
-        background-color: {a68};
+        background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+            stop:0 {a95}, stop:1 {a48});
         color: #FFFFFF;
+    }}
+
+    QFrame#NavCapsule {{
+        background-color: rgba(11, 19, 34, 195);
+        border: 1px solid {palette.border_subtle};
+        border-radius: 15px;
     }}
 
     QPushButton#NavTabButton {{
         background-color: transparent;
-        border: 1px solid transparent;
-        border-radius: 8px;
-        padding: 5px 12px;
+        border: none;
+        border-radius: 11px;
+        padding: 5px 14px;
         color: {palette.text_secondary};
         font-family: {DISPLAY_FONT_FAMILY};
         font-size: 11px;
@@ -241,12 +250,11 @@ def build_stylesheet(palette: HudPalette) -> str:
 
     QPushButton#NavTabButton:hover {{
         background-color: {a20};
-        color: {palette.text_primary};
+        color: #FFFFFF;
     }}
 
     QPushButton#NavTabButton:checked {{
         background-color: {a36};
-        border: 1px solid {palette.accent_primary};
         color: {palette.accent_primary};
     }}
 
@@ -285,11 +293,11 @@ def build_stylesheet(palette: HudPalette) -> str:
     }}
 
     QLineEdit {{
-        background-color: {palette.bg_panel_alt};
+        background-color: rgba(14, 22, 40, 200);
         color: {palette.text_primary};
         border: 1px solid {palette.border_subtle};
-        border-radius: 8px;
-        padding: 6px 12px;
+        border-radius: 16px;
+        padding: 7px 14px;
         min-height: 22px;
         font-size: 13px;
         selection-background-color: {palette.accent_secondary};
@@ -420,6 +428,12 @@ def build_stylesheet(palette: HudPalette) -> str:
 
     QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
         width: 0px;
+    }}
+
+    QFrame#HudTelemetryBox {{
+        background-color: rgba(7, 13, 25, 165);
+        border: 1px solid {palette.border_subtle};
+        border-radius: 10px;
     }}
 
     QToolTip {{

@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#050811" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="styles.css" />
+  <title>J.A.R.V.I.S Mobile Agent</title>
+</head>
+<body>
+  <div class="aurora-bg" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Top Floating Obsidian Glass Bar -->
+    <header class="glass-header">
+      <div class="brand-wrap">
+        <div class="arc-mini" aria-hidden="true"></div>
+        <div class="brand-text">
+          <span class="brand-title">J.A.R.V.I.S</span>
+          <span class="brand-sub">PHONE AGENT</span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <span id="bridge-pill" class="pill pill-warn">● STANDBY</span>
+        <button id="handsfree-btn" class="btn-chip active" type="button" title="Auto-listen for Yes/No confirmation hands-free">AUTO</button>
+        <button id="combat-btn" class="btn-chip" type="button" title="Toggle crimson glow on AI core circle">⚡ COMBAT</button>
+        <button id="speak-toggle-btn" class="btn-icon" type="button" title="Toggle spoken responses">🔊</button>
+      </div>
+    </header>
+
+    <!-- Main Swipeable Content Area -->
+    <main class="view-container">
+      <!-- TAB 1: CORE (AI Core + Confirm Deck + Voice/Text Chat) -->
+      <section id="tab-core" class="tab-view active">
+        <div class="hero-stage">
+          <canvas id="core-canvas" width="320" height="232" aria-label="JARVIS Holographic Core"></canvas>
+          <div class="state-strip" role="group" aria-label="Core State">
+            <span id="model-badge" class="micro-badge">GEMINI • READY</span>
+            <span id="voice-status" class="micro-muted">Tap mic & speak English / Hinglish / Hindi</span>
+          </div>
+          <canvas id="wave-canvas" width="360" height="44" aria-hidden="true"></canvas>
+        </div>
+
+        <!-- Confirmation Preview Tray (WhatsApp / Instagram / LinkedIn / Call) -->
+        <div id="confirm-tray" class="confirm-tray hidden"></div>
+
+        <!-- Conversation & Execution Log Stream -->
+        <div id="chat-stream" class="chat-stream"></div>
+
+        <!-- Quick Voice/Command Chips -->
+        <div class="quick-chips" aria-label="Quick Commands">
+          <button class="qchip" data-fill="Contact ko WhatsApp pr msg krdo Hello" type="button">WhatsApp Msg</button>
+          <button class="qchip" data-fill="Instagram reel pe comment kro Amazing work!" type="button">Insta Comment</button>
+          <button class="qchip" data-fill="Instagram pr post krdo Exploring AI with JARVIS" type="button">Insta Post</button>
+          <button class="qchip" data-fill="LinkedIn pr post krdo Built my own personal AI agent JARVIS!" type="button">LinkedIn Post</button>
+          <button class="qchip" data-fill="LinkedIn profile update krni h headline AI Engineer & Builder" type="button">LinkedIn Profile</button>
+          <button class="qchip" data-send="read screen" type="button">Read Screen</button>
+        </div>
+
+        <!-- Thumb-Zone Floating Command Bar -->
+        <form id="cmd-form" class="cmd-bar">
+          <button id="mic-btn" class="mic-fab" type="button" title="Speak Command">🎙</button>
+          <input id="cmd-input" type="text" autocomplete="off" enterkeyhint="send"
+                 placeholder="Boliyan ya type karein (WhatsApp, Insta, LinkedIn...)" />
+          <button id="send-btn" class="send-btn" type="submit">RUN</button>
+        </form>
+      </section>
+
+      <!-- TAB 2: APPS & FULL PHONE CONTROL -->
+      <section id="tab-apps" class="tab-view">
+        <div class="glass-card">
+          <div class="card-hdr">
+            <span class="accent-bar"></span>
+            <h2>SOCIAL & ACTION COMPOSER</h2>
+            <span class="pill">1-TAP PREVIEW</span>
+          </div>
+          <div class="composer-grid">
+            <select id="composer-type">
+              <option value="whatsapp">WhatsApp Message</option>
+              <option value="insta_comment">Instagram Comment</option>
+              <option value="insta_post">Instagram Post</option>
+              <option value="linkedin_post">LinkedIn Post</option>
+              <option value="linkedin_profile">LinkedIn Profile Update</option>
+            </select>
+            <input id="composer-target" type="text" placeholder="Contact / Target (e.g. Rahul or Headline)" />
+            <textarea id="composer-text" rows="2" placeholder="Message, comment, caption, or post text..."></textarea>
+            <button id="composer-stage-btn" class="btn-primary" type="button">STAGE CONFIRMATION CARD</button>
+          </div>
+        </div>
+
+        <div class="glass-card">
+          <div class="card-hdr">
+            <span class="accent-bar"></span>
+            <h2>PHONE APP LAUNCHER</h2>
+            <span class="pill">ALL APPS</span>
+          </div>
+          <div id="apps-grid" class="apps-grid"></div>
+          <div class="custom-pkg-row">
+            <input id="custom-app-input" type="text" placeholder="Any app name or package (e.g. Spotify, Uber)" />
+            <button id="custom-app-btn" class="btn-chip" type="button">OPEN</button>
+          </div>
+        </div>
+
+        <div class="glass-card">
+          <div class="card-hdr">
+            <span class="accent-bar"></span>
+            <h2>LIVE SCREEN AGENT & NAV</h2>
+            <button id="refresh-screen-btn" class="btn-chip" type="button">SCAN SCREEN</button>
+          </div>
+          <div class="nav-controls">
+            <button class="btn-chip nav-cmd" data-cmd="back" type="button">◁ BACK</button>
+            <button class="btn-chip nav-cmd" data-cmd="home" type="button">⌂ HOME</button>
+            <button class="btn-chip nav-cmd" data-cmd="scroll up" type="button">↑ UP</button>
+            <button class="btn-chip nav-cmd" data-cmd="scroll down" type="button">↓ DOWN</button>
+          </div>
+          <div id="screen-nodes-list" class="nodes-list">
+            <p class="muted-note">Tap SCAN SCREEN when phone is bridged to inspect visible buttons & text fields.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: PHONE LINK, ACCESSIBILITY APK & ADB -->
+      <section id="tab-link" class="tab-view">
+        <div class="glass-card">
+          <div class="card-hdr">
+            <span class="accent-bar"></span>
+            <h2>ANDROID FULL-ACCESS BRIDGE</h2>
+            <span id="link-mode-badge" class="pill">STANDBY</span>
+          </div>
+          <div id="bridge-details" class="bridge-details"></div>
+        </div>
+
+        <div class="glass-card">
+          <div class="card-hdr">
+            <span class="accent-bar"></span>
+            <h2>WIRELESS ADB CONNECT</h2>
+            <span class="pill">NO APK OPTION</span>
+          </div>
+          <p class="muted-note">On Android: Developer Options → Wireless Debugging → Pair/Enable, then enter IP:PORT:</p>
+          <div class="custom-pkg-row">
+            <input id="adb-endpoint" type="text" placeholder="<phone-ip>:41235" />
+            <button id="adb-connect-btn" class="btn-primary" type="button">CONNECT</button>
+          </div>
+          <p id="adb-msg" class="muted-note"></p>
+        </div>
+
+        <div class="glass-card">
+          <div class="card-hdr">
+            <span class="accent-bar"></span>
+            <h2>VOICE & COMPANION SETUP</h2>
+          </div>
+          <label class="field-lbl">Speech Recognition Language</label>
+          <select id="voice-lang">
+            <option value="en-IN">English / Hinglish (India)</option>
+            <option value="hi-IN">Hindi (हिन्दी)</option>
+            <option value="en-US">English (US)</option>
+          </select>
+          <div id="device-key-box" class="composer-grid hidden">
+            <label class="field-lbl">Your Own Gemini API Key (Stored Only on This Phone)</label>
+            <div class="custom-pkg-row">
+              <input id="device-gemini-key" type="password" placeholder="Optional AIza... key for conversational AI" />
+              <button id="save-device-key-btn" class="btn-primary" type="button">SAVE KEY</button>
+            </div>
+            <p id="device-key-msg" class="muted-note"></p>
+          </div>
+          <div class="setup-steps">
+            <p><strong>Standalone Mode (Any Phone, No PC):</strong> Install APK, enable <em>ACC</em> (Accessibility) &amp; <em>OVERLAY</em> ("Display over other apps"), and say <strong>"Hey Jarvis"</strong> or <strong>"Suno Jarvis"</strong> after unlocking.</p>
+            <p><strong>PC Link / PWA Mode:</strong> Open JARVIS Desktop on same Wi-Fi (optional) or tap <em>Add to Home screen</em>.</p>
+          </div>
+          <a id="apk-download-btn" class="btn-primary" href="#" style="text-align:center;text-decoration:none;display:block;">⬇ DOWNLOAD JARVIS ANDROID APK</a>
+          <button id="unpair-btn" class="btn-danger-outline" type="button">DISCONNECT / CHANGE PAIRING PIN</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Thumb Navigation Dock -->
+    <nav class="bottom-nav" aria-label="Primary Tabs">
+      <button class="nav-tab active" data-tab="core" type="button">
+        <span class="nav-ico">◎</span>
+        <span>CORE</span>
+      </button>
+      <button class="nav-tab" data-tab="apps" type="button">
+        <span class="nav-ico">⊞</span>
+        <span>APPS</span>
+      </button>
+      <button class="nav-tab" data-tab="link" type="button">
+        <span class="nav-ico">⛓</span>
+        <span>LINK</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Pairing PIN Overlay (only shown when token is missing/unauthorized) -->
+  <div id="pair-overlay" class="pair-overlay hidden">
+    <div class="glass-card pair-card">
+      <div class="card-hdr">
+        <span class="accent-bar"></span>
+        <h2>PAIR WITH JARVIS</h2>
+        <span class="pill">SECURE LINK</span>
+      </div>
+      <p class="muted-note">Enter the 6-digit Pairing PIN shown inside Desktop JARVIS → Mobile Companion.</p>
+      <input id="pin-input" type="tel" maxlength="6" inputmode="numeric" placeholder="6-digit PIN" />
+      <button id="pair-submit-btn" class="btn-primary" type="button">AUTHENTICATE DEVICE</button>
+      <p id="pair-error" class="err-note"></p>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

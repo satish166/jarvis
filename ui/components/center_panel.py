@@ -1,4 +1,4 @@
-"""Center HUD panel: animated AI Core, state controls, waveform, mic, response feed & input."""
+"""Center Stark Command Stage: Frameless Holographic AI Core, Waveform & Obsidian Stream."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QPushButton,
     QScrollArea,
@@ -26,72 +27,143 @@ from ui.components.waveform_widget import WaveformWidget
 from ui.styles.theme import MONO_FONT_FAMILY, HudPalette, get_palette, hex_rgba
 
 
+class _HeroCoreStage(QWidget):
+    """Frameless transparent chamber holding the floating AI Core without boxy borders."""
+
+    def __init__(self, palette: HudPalette, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._palette = palette
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 2, 6, 4)
+        outer.setSpacing(6)
+
+        # Minimal top floating micro-bar (no solid panel box)
+        top_strip = QHBoxLayout()
+        top_strip.setContentsMargins(6, 0, 6, 0)
+        self._stage_title = QLabel("NEURAL HOLOGRAM STAGE")
+        self._stage_title.setObjectName("HudMono")
+        self._stage_badge = QLabel("IDLE")
+        self._stage_badge.setObjectName("StatusPill")
+        top_strip.addWidget(self._stage_title)
+        top_strip.addStretch(1)
+        top_strip.addWidget(self._stage_badge)
+        outer.addLayout(top_strip)
+
+        self.body_layout = QVBoxLayout()
+        self.body_layout.setContentsMargins(0, 0, 0, 0)
+        self.body_layout.setSpacing(8)
+        outer.addLayout(self.body_layout, 1)
+
+        self.set_palette(palette)
+
+    def set_palette(self, palette: HudPalette) -> None:
+        self._palette = palette
+        self._stage_title.setStyleSheet(
+            f"font-size: 9.5px; letter-spacing: 1.8px; color: {palette.text_muted}; font-weight: 700;"
+        )
+        self.set_badge(self._stage_badge.text(), palette.accent_primary)
+
+    def set_badge(self, text: str, color: str | None = None) -> None:
+        c = color or self._palette.accent_primary
+        self._stage_badge.setText(text.upper())
+        self._stage_badge.setStyleSheet(
+            f"""
+            QLabel#StatusPill {{
+                color: {c};
+                background-color: {hex_rgba(c, 22)};
+                border: 1px solid {hex_rgba(c, 95)};
+                border-radius: 10px;
+                padding: 2px 9px;
+                font-size: 9.5px;
+                font-weight: 700;
+                letter-spacing: 1px;
+            }}
+            """
+        )
+
+
 class _MessageCard(QFrame):
-    """Single holographic conversation entry card with optional replay/copy actions."""
+    """Glassmorphic conversation card with crisp accent indicator and readable wrapping."""
 
     speak_clicked = Signal(str)
 
     def __init__(self, sender: str, text: str, palette: HudPalette, is_user: bool) -> None:
         super().__init__()
+        self._sender = sender
         self._is_user = is_user
         self._palette = palette
         self._accent = palette.accent_secondary if is_user else palette.accent_primary
+        self.setObjectName("JarvisMsgCard")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        col = QVBoxLayout(self)
-        col.setContentsMargins(12, 8, 12, 8)
-        col.setSpacing(4)
 
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(6)
+        layout = QVBoxLayout(self)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        layout.setContentsMargins(13, 9, 13, 10)
+        layout.setSpacing(5)
 
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
         self._timestamp = datetime.now().strftime("%H:%M:%S")
         self._meta = QLabel(f"{sender.upper()}  •  {self._timestamp}")
         self._meta.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        header.addWidget(self._meta, 1)
+        self._meta.setObjectName("HudMono")
+        meta_row.addWidget(self._meta, 1)
+
+        self._copy_btn = QPushButton("COPY")
+        self._copy_btn.setFixedHeight(20)
+        self._copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._copy_btn.clicked.connect(self._copy_body)
+        meta_row.addWidget(self._copy_btn)
 
         if not is_user:
-            copy_btn = QPushButton("COPY")
-            copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            copy_btn.setToolTip("Copy response text")
-            copy_btn.setStyleSheet(
-                f"font-family: {MONO_FONT_FAMILY}; font-size: 9px; padding: 2px 7px; border-radius: 4px;"
-            )
-            copy_btn.clicked.connect(self._copy_body)
+            self._speak_btn = QPushButton("🔊 SPEAK")
+            self._speak_btn.setFixedHeight(20)
+            self._speak_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._speak_btn.clicked.connect(lambda: self.speak_clicked.emit(self._body.text()))
+            meta_row.addWidget(self._speak_btn)
+        else:
+            self._speak_btn = None
 
-            speak_btn = QPushButton("SPEAK")
-            speak_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            speak_btn.setToolTip("Read response aloud via Piper TTS")
-            speak_btn.setStyleSheet(
-                f"font-family: {MONO_FONT_FAMILY}; font-size: 9px; padding: 2px 7px; border-radius: 4px;"
-            )
-            speak_btn.clicked.connect(lambda: self.speak_clicked.emit(self._body.text()))
-            header.addWidget(copy_btn)
-            header.addWidget(speak_btn)
+        layout.addLayout(meta_row)
 
         self._body = QLabel(text)
         self._body.setWordWrap(True)
         self._body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self._body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self._body)
 
-        col.addLayout(header)
-        col.addWidget(self._body)
         self.set_palette(palette)
 
     def set_palette(self, palette: HudPalette) -> None:
         self._palette = palette
         self._accent = palette.accent_secondary if self._is_user else palette.accent_primary
-        bg = palette.bg_panel_alt if self._is_user else palette.bg_panel
-        border = hex_rgba(palette.accent_primary, 42)
+        bg_tint = hex_rgba(self._accent, 22 if self._is_user else 12)
+        border_tint = hex_rgba(self._accent, 68 if self._is_user else 42)
         self.setStyleSheet(
-            f"QFrame {{ background-color: {bg}; border: 1px solid {border}; "
-            f"border-left: 3px solid {self._accent}; border-radius: 8px; }}"
+            f"""
+            QFrame#JarvisMsgCard {{
+                background-color: {bg_tint};
+                border: 1px solid {border_tint};
+                border-radius: 12px;
+            }}
+            """
         )
         self._meta.setStyleSheet(
-            f"font-family: {MONO_FONT_FAMILY}; font-size: 10px; font-weight: 700; "
-            f"color: {self._accent}; letter-spacing: 1px;"
+            f"font-family: {MONO_FONT_FAMILY}; font-size: 9.5px; color: {self._accent}; font-weight: 700; letter-spacing: 0.9px;"
         )
-        self._body.setStyleSheet(f"font-size: 12.5px; color: {palette.text_primary}; line-height: 1.38;")
+        self._body.setStyleSheet(f"font-size: 12.5px; color: {palette.text_primary};")
+        btn_style = (
+            f"QPushButton {{ font-size: 9px; padding: 1px 8px; border-radius: 9px; "
+            f"background: {hex_rgba(self._accent, 20)}; border: 1px solid {hex_rgba(self._accent, 65)}; "
+            f"color: {palette.text_secondary}; }}"
+            f"QPushButton:hover {{ color: {palette.text_primary}; border-color: {self._accent}; }}"
+        )
+        self._copy_btn.setStyleSheet(btn_style)
+        if self._speak_btn is not None:
+            self._speak_btn.setStyleSheet(btn_style)
 
     def _copy_body(self) -> None:
         cb = QGuiApplication.clipboard()
@@ -107,7 +179,7 @@ class _MessageCard(QFrame):
 
 
 class CenterPanel(QWidget):
-    """Central command stage hosting AI Core, waveform, conversation log, and command input."""
+    """Middle command stack featuring frameless floating AI Core and Obsidian chat stream."""
 
     command_submitted = Signal(str)
     stop_requested = Signal()
@@ -119,26 +191,29 @@ class CenterPanel(QWidget):
     def __init__(self, palette: HudPalette | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette or get_palette("cyan")
+        self._core_palette = self._palette
         self._mic_muted = False
         self._busy = False
         self._streaming_card: _MessageCard | None = None
         self._streaming_buffer: list[str] = []
+        self._auto_scroll = True
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        # 1. AI Core + State Selector + Waveform Chamber
-        self._core_panel = HudPanel("JARVIS AI CORE", badge="PHASE 1 HUD", palette=self._palette)
-        self._core_panel.set_highlighted(True)
+        # 1. Frameless Holographic Core Chamber + Segmented State Pill + Waveform
+        self._core_panel = _HeroCoreStage(palette=self._palette)
 
-        self._ai_core = AICoreWidget(palette=self._palette)
+        self._ai_core = AICoreWidget(palette=self._core_palette)
         self._core_panel.body_layout.addWidget(self._ai_core, 1)
 
-        # State preview & status selector pills
-        state_row = QHBoxLayout()
-        state_row.setSpacing(6)
-        state_row.addStretch(1)
+        # Sleek segmented glass pill capsule for AssistantState
+        state_capsule = QFrame()
+        state_capsule.setObjectName("NavCapsule")
+        state_row = QHBoxLayout(state_capsule)
+        state_row.setContentsMargins(4, 3, 4, 3)
+        state_row.setSpacing(4)
         self._state_group = QButtonGroup(self)
         self._state_group.setExclusive(True)
         self._state_buttons: dict[AssistantState, QPushButton] = {}
@@ -149,23 +224,32 @@ class CenterPanel(QWidget):
             AssistantState.SPEAKING,
         ):
             btn = QPushButton(st.value)
-            btn.setObjectName("StatePill")
+            btn.setObjectName("NavTabButton")
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(24)
             if st == AssistantState.IDLE:
                 btn.setChecked(True)
             btn.clicked.connect(lambda _c=False, s=st: self.state_selected.emit(s))
             self._state_group.addButton(btn)
             self._state_buttons[st] = btn
             state_row.addWidget(btn)
-        state_row.addStretch(1)
-        self._core_panel.body_layout.addLayout(state_row)
 
-        # Waveform + Mic status strip
+        state_wrap = QHBoxLayout()
+        state_wrap.setContentsMargins(0, 0, 0, 0)
+        state_wrap.addStretch(1)
+        state_wrap.addWidget(state_capsule)
+        state_wrap.addStretch(1)
+        self._core_panel.body_layout.addLayout(state_wrap)
+
         self._waveform = WaveformWidget(palette=self._palette)
         self._core_panel.body_layout.addWidget(self._waveform)
 
-        mic_row = QHBoxLayout()
+        # Minimal floating voice status + push-to-talk strip
+        self._voice_bar = QFrame()
+        self._voice_bar.setObjectName("HudTelemetryBox")
+        mic_row = QHBoxLayout(self._voice_bar)
+        mic_row.setContentsMargins(12, 6, 10, 6)
         mic_row.setSpacing(8)
         self._mic_status_lbl = QLabel("VOICE: INITIALIZING AUDIO...")
         self._mic_status_lbl.setObjectName("HudMono")
@@ -175,22 +259,24 @@ class CenterPanel(QWidget):
         self._talk_btn.setObjectName("PrimaryHudButton")
         self._talk_btn.setToolTip("Start voice input, commit speech, or interrupt speaking")
         self._talk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._talk_btn.setFixedHeight(28)
         self._talk_btn.clicked.connect(self.voice_talk_requested.emit)
 
         self._mic_btn = QPushButton("◉ MUTE MIC")
         self._mic_btn.setCheckable(True)
         self._mic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mic_btn.setFixedHeight(28)
         self._mic_btn.clicked.connect(self._on_mic_clicked)
 
         mic_row.addWidget(self._mic_status_lbl, 1)
         mic_row.addWidget(self._talk_btn)
         mic_row.addWidget(self._mic_btn)
-        self._core_panel.body_layout.addLayout(mic_row)
+        self._core_panel.body_layout.addWidget(self._voice_bar)
 
-        layout.addWidget(self._core_panel, 3)
+        layout.addWidget(self._core_panel, 11)
 
-        # 2. Conversation Response Stream + Command Prompt
-        self._comms_panel = HudPanel("COMMAND & RESPONSE STREAM", badge="AI BRAIN LIVE", palette=self._palette)
+        # 2. Obsidian Glass Conversation Stream + Floating Pill Prompt Capsule
+        self._comms_panel = HudPanel("COMMAND STREAM", badge="AI BRAIN LIVE", palette=self._palette)
 
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -198,25 +284,31 @@ class CenterPanel(QWidget):
         self._scroll.setMinimumHeight(130)
         self._scroll.viewport().setAutoFillBackground(False)
         self._scroll.viewport().setStyleSheet("background: transparent;")
-        self._auto_scroll = True
         self._scroll.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
+
         self._msg_container = QWidget()
         self._msg_container.setStyleSheet("background: transparent;")
         self._msg_layout = QVBoxLayout(self._msg_container)
         self._msg_layout.setContentsMargins(0, 0, 4, 0)
         self._msg_layout.setSpacing(8)
         self._msg_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._msg_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self._scroll.setWidget(self._msg_container)
         self._comms_panel.body_layout.addWidget(self._scroll, 1)
 
+        # Sleek unified pill command input row
         input_row = QHBoxLayout()
+        input_row.setContentsMargins(0, 4, 0, 0)
         input_row.setSpacing(8)
         self._input = QLineEdit()
-        self._input.setPlaceholderText("Ask JARVIS in English, Hindi, or Hinglish (or /help, /status, /clear)...")
+        self._input.setMinimumHeight(38)
+        self._input.setPlaceholderText("Command JARVIS in English, Hindi, or Hinglish (/help, /status, /clear)...")
         self._input.returnPressed.connect(self._submit)
 
         self._send_btn = QPushButton("EXECUTE")
         self._send_btn.setObjectName("PrimaryHudButton")
+        self._send_btn.setMinimumHeight(38)
+        self._send_btn.setMinimumWidth(98)
         self._send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._send_btn.clicked.connect(self._on_action_btn_clicked)
 
@@ -224,10 +316,9 @@ class CenterPanel(QWidget):
         input_row.addWidget(self._send_btn)
         self._comms_panel.body_layout.addLayout(input_row)
 
-        layout.addWidget(self._comms_panel, 2)
+        layout.addWidget(self._comms_panel, 9)
 
     def _on_mic_clicked(self, checked: bool) -> None:
-        self._mic_muted = checked
         self.set_mic_muted(checked)
         self.mic_toggled.emit(checked)
 
@@ -258,7 +349,9 @@ class CenterPanel(QWidget):
             self._input.setFocus()
 
     def set_palette(self, palette: HudPalette) -> None:
+        """Update outer workspace palette (waveform, stream, buttons) and sync core palette."""
         self._palette = palette
+        self._core_palette = palette
         self._core_panel.set_palette(palette)
         self._comms_panel.set_palette(palette)
         self._ai_core.set_palette(palette)
@@ -270,6 +363,12 @@ class CenterPanel(QWidget):
         self.set_state(self._ai_core.state())
         self.set_mic_muted(self._mic_muted)
         self._comms_panel.set_badge("THINKING..." if self._busy else "AI BRAIN LIVE", palette.accent_primary)
+
+    def set_core_palette(self, core_palette: HudPalette) -> None:
+        """Color ONLY the center JARVIS AI Core orb (used by isolated Combat Red mode)."""
+        self._core_palette = core_palette
+        self._ai_core.set_palette(core_palette)
+        self._core_panel.set_badge(self._ai_core.state().value, self._palette.accent_primary)
 
     def set_animations_enabled(self, enabled: bool) -> None:
         self._ai_core.set_animations_enabled(enabled)
@@ -368,4 +467,6 @@ class CenterPanel(QWidget):
             item = self._msg_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()

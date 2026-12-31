@@ -1,0 +1,425 @@
+"""Tests for JARVIS Mobile PWA Server, Hinglish/English Phone Agent, Confirmation Gates & ADB XML."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+import websockets
+
+from config.settings import JarvisSettings
+from mobile.adb_controller import parse_uiautomator_xml
+from mobile.phone_actions import match_confirmation_intent, parse_mobile_command
+from mobile.server import JarvisMobileServer, PhoneAgentCoordinator
+
+
+def _http_json(url: str, method: str = "GET", body: dict | None = None, token: str = "") -> tuple[int, dict]:
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read().decode("utf-8"))
+
+
+def test_mobile_multilingual_intent_parsing_and_confirm_flags():
+    # WhatsApp Hinglish -> confirmation required
+    wa = parse_mobile_command("Rahul ko whatsapp pr msg krdo ki Kal 10 baje milte hain")
+    assert wa.handled and wa.plan is not None
+    assert wa.plan.action_type == "whatsapp_send"
+    assert wa.plan.target == "Rahul"
+    assert "Kal 10 baje milte hain" in wa.plan.payload_text
+    assert wa.plan.requires_confirmation is True
+
+    # Instagram comment -> confirmation required
+    ig_c = parse_mobile_command("Instagram reel pe comment kro Amazing work bro!")
+    assert ig_c.handled and ig_c.plan is not None
+    assert ig_c.plan.action_type == "instagram_comment"
+    assert ig_c.plan.payload_text == "Amazing work bro!"
+    assert ig_c.plan.requires_confirmation is True
+
+    # Instagram post -> confirmation required
+    ig_p = parse_mobile_command("Instagram pr post krdo Weekend coding vibes")
+    assert ig_p.handled and ig_p.plan is not None
+    assert ig_p.plan.action_type == "instagram_post"
+    assert ig_p.plan.requires_confirmation is True
+
+    # LinkedIn post & profile update -> confirmation required
+    li_p = parse_mobile_command("LinkedIn pr post krdo Built JARVIS AI assistant")
+    assert li_p.handled and li_p.plan is not None
+    assert li_p.plan.action_type == "linkedin_post"
+    assert li_p.plan.requires_confirmation is True
+
+    li_prof = parse_mobile_command("LinkedIn profile update krni h headline AI Systems Engineer")
+    assert li_prof.handled and li_prof.plan is not None
+    assert li_prof.plan.action_type == "linkedin_profile_update"
+    assert "AI Systems Engineer" in li_prof.plan.payload_text
+    assert li_prof.plan.requires_confirmation is True
+
+    # Navigation / launch -> immediate (no confirm prompt)
+    op = parse_mobile_command("WhatsApp kholo")
+    assert op.handled and op.execute_now is True and op.plan is not None
+    assert op.plan.package_name == "com.whatsapp"
+    assert op.plan.requires_confirmation is False
+
+    scr = parse_mobile_command("scroll down")
+    assert scr.handled and scr.execute_now is True
+
+
+def test_hands_free_hinglish_voice_confirmation_and_cancellation():
+    # Natural Hinglish & English affirmative confirmations
+    for yes_phrase in (
+        "yes bhejdo",
+        "yes bhej do",
+        "haa",
+        "haan",
+        "haan bhai kar do",
+        "ok send it",
+        "confirm post karo",
+        "theek hai jaane do",
+    ):
+        assert match_confirmation_intent(yes_phrase) is True, f"Failed affirm: {yes_phrase}"
+
+    # Natural Hinglish & English rejections
+    for no_phrase in (
+        "naa",
+        "na",
+        "nahi",
+        "naa mat bhejo",
+        "nahi rehne do",
+        "cancel kar do",
+        "don't send",
+        "ruk jao",
+    ):
+        assert match_confirmation_intent(no_phrase) is False, f"Failed reject: {no_phrase}"
+
+    # Unrelated or brand-new mobile command must return None (never mis-confirm)
+    assert match_confirmation_intent("Anita ko whatsapp msg krdo Hi") is None
+    assert match_confirmation_intent("open youtube") is None
+
+
+def test_spoken_yes_bhejdo_executes_staged_action_without_button_tap(tmp_path: Path):
+    settings = JarvisSettings(ai_provider="ollama", mobile_bridge_enabled=True)
+    coordinator = PhoneAgentCoordinator(assistant=None, settings=settings)
+    server = JarvisMobileServer(
+        coordinator=coordinator,
+        host="127.0.0.1",
+        http_port=0,
+        ws_port=0,
+        pairing_path=tmp_path / "pair_voice.json",
+    )
+    http_port, ws_port = server.start()
+    try:
+        base_url = f"http://127.0.0.1:{http_port}"
+        _, paired = _http_json(f"{base_url}/api/pair", method="POST", body={"pin": server.credentials.pin})
+        token = paired["token"]
+
+        async def _voice_flow():
+            android_uri = f"ws://127.0.0.1:{ws_port}/ws/android?token={token}"
+            async with websockets.connect(android_uri) as aws:
+                await aws.send(
+                    json.dumps(
+                        {
+                            "type": "register",
+                            "device_id": "voice_dev",
+                            "device_name": "OnePlus 12",
+                            "android_version": "15",
+                            "accessibility_enabled": True,
+                        }
+                    )
+                )
+                await asyncio.wait_for(aws.recv(), timeout=3.0)
+
+                loop = asyncio.get_running_loop()
+                # Step 1: Speak WhatsApp command -> stages preview + asks voice follow-up
+                _, chat1 = await loop.run_in_executor(
+                    None,
+                    lambda: _http_json(
+                        f"{base_url}/api/chat",
+                        method="POST",
+                        body={"text": "Rahul ko whatsapp pr msg krdo ki Kal milte hain"},
+                        token=token,
+                    ),
+                )
+                assert chat1["await_voice_confirm"] is True
+                assert len(chat1["pending_actions"]) == 1
+
+                # Step 2: Speak "yes bhejdo" without tapping Confirm button -> dispatches live!
+                chat2_fut = loop.run_in_executor(
+                    None,
+                    lambda: _http_json(
+                        f"{base_url}/api/chat",
+                        method="POST",
+                        body={"text": "yes bhejdo"},
+                        token=token,
+                    ),
+                )
+                plan_msg = json.loads(await asyncio.wait_for(aws.recv(), timeout=4.0))
+                assert plan_msg["type"] == "execute_plan"
+                await aws.send(
+                    json.dumps(
+                        {
+                            "type": "execution_result",
+                            "action_id": plan_msg["action_id"],
+                            "ok": True,
+                            "message": "Sent cleanly",
+                        }
+                    )
+                )
+                _, chat2 = await chat2_fut
+                assert chat2["executed"] is True
+                assert chat2["pending_actions"] == []
+
+                # Step 3: Stage another action, then speak "naa rehne do" -> cancels without executing
+                _, chat3 = await loop.run_in_executor(
+                    None,
+                    lambda: _http_json(
+                        f"{base_url}/api/chat",
+                        method="POST",
+                        body={"text": "Instagram reel pe comment kro Nice!"},
+                        token=token,
+                    ),
+                )
+                assert chat3["await_voice_confirm"] is True
+                _, chat4 = await loop.run_in_executor(
+                    None,
+                    lambda: _http_json(
+                        f"{base_url}/api/chat",
+                        method="POST",
+                        body={"text": "naa rehne do"},
+                        token=token,
+                    ),
+                )
+                assert chat4["executed"] is False
+                assert chat4["pending_actions"] == []
+                assert "Cancelled" in chat4["reply"]
+
+        asyncio.run(_voice_flow())
+    finally:
+        server.stop()
+
+
+def test_uiautomator_xml_node_parsing():
+    sample_xml = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+    <hierarchy rotation="0">
+      <node text="" resource-id="com.whatsapp:id/entry" class="android.widget.EditText"
+            content-desc="Message" clickable="true" focusable="true" scrollable="false"
+            bounds="[120,1800][860,1920]" />
+      <node text="" resource-id="com.whatsapp:id/send" class="android.widget.ImageButton"
+            content-desc="Send" clickable="true" focusable="true" scrollable="false"
+            bounds="[880,1800][1020,1920]" />
+    </hierarchy>"""
+    nodes = parse_uiautomator_xml(sample_xml)
+    assert len(nodes) == 2
+    assert nodes[0].editable is True and nodes[0].matches("Message")
+    assert nodes[0].cx == 490 and nodes[0].cy == 1860
+    assert nodes[1].clickable is True and nodes[1].matches("Send")
+    assert nodes[1].cx == 950 and nodes[1].cy == 1860
+
+
+def test_mobile_server_auth_pairing_confirm_gate_and_android_ws_roundtrip(tmp_path: Path):
+    settings = JarvisSettings(ai_provider="ollama", mobile_bridge_enabled=True)
+    coordinator = PhoneAgentCoordinator(assistant=None, settings=settings)
+    server = JarvisMobileServer(
+        coordinator=coordinator,
+        host="127.0.0.1",
+        http_port=0,
+        ws_port=0,
+        pairing_path=tmp_path / "pairing.json",
+    )
+    http_port, ws_port = server.start()
+    try:
+        base_url = f"http://127.0.0.1:{http_port}"
+
+        # 1. Public health OK; protected endpoint requires auth
+        code, health = _http_json(f"{base_url}/api/health")
+        assert code == 200 and health["status"] == "ok"
+        code_unauth, _ = _http_json(f"{base_url}/api/bootstrap")
+        assert code_unauth == 401
+
+        # 2. Pair using 6-digit PIN
+        code_pair, paired = _http_json(
+            f"{base_url}/api/pair",
+            method="POST",
+            body={"pin": server.credentials.pin},
+        )
+        assert code_pair == 200 and paired["ok"] is True
+        token = paired["token"]
+
+        # 3. Chat WhatsApp command stages Confirmation Card WITHOUT executing prematurely
+        code_chat, chat_res = _http_json(
+            f"{base_url}/api/chat",
+            method="POST",
+            body={"text": "Rahul ko whatsapp pr msg krdo ki Hello from test"},
+            token=token,
+        )
+        assert code_chat == 200
+        assert len(chat_res["pending_actions"]) == 1
+        pending = chat_res["pending_actions"][0]
+        assert pending["action_type"] == "whatsapp_send"
+        assert pending["status"] == "pending"
+
+        # 4. Run mock Android Companion Accessibility WebSocket + client WS to verify live confirm execution
+        async def _run_roundtrip() -> tuple[dict, dict, dict]:
+            client_uri = f"ws://127.0.0.1:{ws_port}/ws/client?token={token}"
+            android_uri = f"ws://127.0.0.1:{ws_port}/ws/android?token={token}"
+
+            async with websockets.connect(client_uri) as cws, websockets.connect(android_uri) as aws:
+                # Consume initial bridge_status frame on client WS
+                _init_frame = json.loads(await asyncio.wait_for(cws.recv(), timeout=3.0))
+
+                # Register mock Android phone with Accessibility ON
+                await aws.send(
+                    json.dumps(
+                        {
+                            "type": "register",
+                            "device_id": "pixel_test_1",
+                            "device_name": "Pixel 8 Pro",
+                            "android_version": "15",
+                            "accessibility_enabled": True,
+                            "battery_percent": 92,
+                        }
+                    )
+                )
+                reg_ack = json.loads(await asyncio.wait_for(aws.recv(), timeout=3.0))
+                assert reg_ack["type"] == "registered"
+
+                # Trigger HTTP POST /api/confirm with edited payload in worker thread
+                loop = asyncio.get_running_loop()
+                confirm_fut = loop.run_in_executor(
+                    None,
+                    lambda: _http_json(
+                        f"{base_url}/api/confirm",
+                        method="POST",
+                        body={
+                            "action_id": pending["action_id"],
+                            "payload_text": "Edited WhatsApp text!",
+                        },
+                        token=token,
+                    ),
+                )
+
+                # Android Accessibility WS receives execute_plan command with edited text
+                plan_msg = json.loads(await asyncio.wait_for(aws.recv(), timeout=4.0))
+                assert plan_msg["type"] == "execute_plan"
+                input_steps = [s for s in plan_msg["plan"]["steps"] if s["op"] == "find_input"]
+                assert any(s["params"].get("text") == "Edited WhatsApp text!" for s in input_steps)
+
+                # Simulate Android executing all steps cleanly
+                await aws.send(
+                    json.dumps(
+                        {
+                            "type": "execution_result",
+                            "action_id": plan_msg["action_id"],
+                            "ok": True,
+                            "message": "Sent WhatsApp message to Rahul",
+                            "nodes": [{"text": "Sent", "clickable": False, "cx": 500, "cy": 900}],
+                        }
+                    )
+                )
+
+                status_code, confirm_res = await confirm_fut
+                assert status_code == 200
+                assert confirm_res["ok"] is True
+
+                # Test Combat core toggle sync via API -> client WebSocket receives theme_change
+                await loop.run_in_executor(
+                    None,
+                    lambda: _http_json(
+                        f"{base_url}/api/theme",
+                        method="POST",
+                        body={"combat_core": True},
+                        token=token,
+                    ),
+                )
+                seen_theme = None
+                for _ in range(8):
+                    ev = json.loads(await asyncio.wait_for(cws.recv(), timeout=3.0))
+                    if ev.get("type") == "theme_change":
+                        seen_theme = ev
+                        break
+                assert seen_theme is not None and seen_theme["combat_core"] is True
+                return reg_ack, plan_msg, confirm_res
+
+        _reg, _plan, conf = asyncio.run(_run_roundtrip())
+        assert conf["plan"]["status"] == "executed"
+    finally:
+        server.stop()
+
+
+def test_mobile_webapp_and_android_companion_assets_exist():
+    root = Path(__file__).resolve().parent.parent / "mobile"
+    for rel in (
+        "webapp/index.html",
+        "webapp/styles.css",
+        "webapp/app.js",
+        "webapp/manifest.webmanifest",
+        "webapp/sw.js",
+        "webapp/icon.svg",
+        "android_companion/settings.gradle.kts",
+        "android_companion/build.gradle.kts",
+        "android_companion/app/build.gradle.kts",
+        "android_companion/app/src/main/AndroidManifest.xml",
+        "android_companion/app/src/main/res/xml/jarvis_accessibility_config.xml",
+        "android_companion/app/src/main/java/com/jarvis/mobile/JarvisAccessibilityService.kt",
+        "android_companion/app/src/main/java/com/jarvis/mobile/JarvisBridgeClient.kt",
+        "android_companion/app/src/main/java/com/jarvis/mobile/JarvisBootAndUnlockReceiver.kt",
+        "android_companion/app/src/main/java/com/jarvis/mobile/JarvisLocalEngine.kt",
+        "android_companion/app/src/main/java/com/jarvis/mobile/JarvisWakeService.kt",
+        "android_companion/app/src/main/java/com/jarvis/mobile/MainActivity.kt",
+    ):
+        assert (root / rel).is_file(), f"Missing mobile asset: {rel}"
+
+
+def test_compiled_android_apk_served_cleanly_over_authenticated_http(tmp_path: Path):
+    apk = (
+        Path(__file__).resolve().parent.parent
+        / "mobile"
+        / "android_companion"
+        / "app"
+        / "build"
+        / "outputs"
+        / "apk"
+        / "debug"
+        / "app-debug.apk"
+    )
+    assert apk.is_file(), "Compiled debug APK missing"
+
+    settings = JarvisSettings(ai_provider="ollama", mobile_bridge_enabled=True)
+    coordinator = PhoneAgentCoordinator(assistant=None, settings=settings)
+    server = JarvisMobileServer(
+        coordinator=coordinator,
+        host="127.0.0.1",
+        http_port=0,
+        ws_port=0,
+        pairing_path=tmp_path / "pair_apk.json",
+    )
+    http_port, _ = server.start()
+    try:
+        unauth_code, _ = _http_json(f"http://127.0.0.1:{http_port}/download/jarvis-phone-agent.apk")
+        assert unauth_code == 401
+
+        code_boot, boot = _http_json(
+            f"http://127.0.0.1:{http_port}/api/bootstrap",
+            token=server.credentials.token,
+        )
+        assert code_boot == 200 and boot["apk_ready"] is True
+
+        dl_url = f"http://127.0.0.1:{http_port}/download/jarvis-phone-agent.apk?token={server.credentials.token}"
+        with urllib.request.urlopen(dl_url, timeout=5.0) as resp:
+            assert resp.status == 200
+            head = resp.read(4)
+            assert head == b"PK\x03\x04"
+    finally:
+        server.stop()

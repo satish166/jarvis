@@ -22,6 +22,7 @@ from automation.system_control import (
     take_screenshot,
 )
 from core.custom_commands import CustomCommandStore, execute_safe_custom_action, normalize_trigger
+from mobile.phone_actions import match_confirmation_intent
 from monitoring.system_monitor import SystemSnapshot
 
 
@@ -100,11 +101,12 @@ class CommandRouter:
         if not lower:
             return RouteDecision(handled=False)
 
-        # 0. Handle pending confirmation responses first
+        # 0. Handle pending confirmation responses first (supports natural Hinglish & English voice)
         if self._pending_action is not None:
-            if lower in ("yes", "y", "confirm", "ok", "haan", "ha", "karo", "proceed"):
+            intent = match_confirmation_intent(lower)
+            if intent is True:
                 return self.resolve_confirmation(True)
-            if lower in ("no", "n", "cancel", "stop", "nahi", "mat karo", "abort"):
+            if intent is False:
                 return self.resolve_confirmation(False)
 
         # Normalize conversational filler phrases ("please", "zara", "sir", etc.)

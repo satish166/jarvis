@@ -1,0 +1,18 @@
+{
+  "name": "J.A.R.V.I.S Mobile",
+  "short_name": "JARVIS",
+  "description": "Tony Stark inspired personal AI phone agent & Android automation command center.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#050811",
+  "theme_color": "#050811",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

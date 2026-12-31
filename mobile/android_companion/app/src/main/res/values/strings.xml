@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">JARVIS Phone Agent</string>
+    <string name="accessibility_service_label">JARVIS Phone Agent</string>
+    <string name="accessibility_service_description">Allows J.A.R.V.I.S to read UI elements and execute confirmed taps, scrolling, and typing in WhatsApp, Instagram, LinkedIn, and other apps on your command.</string>
+</resources>

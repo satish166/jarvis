@@ -6,7 +6,7 @@ import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QConicalGradient, QFont, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from ui.styles.theme import MONO_FONT_FAMILY, HudPalette, get_palette
 
@@ -21,8 +21,8 @@ class VisionPreviewWidget(QWidget):
         self._active = False
         self._angle = 0.0
         self._frame: QPixmap | None = None
-        self.setMinimumHeight(88)
-        self.setMaximumHeight(108)
+        self.setFixedHeight(62)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def set_palette(self, palette: HudPalette) -> None:
         self._palette = palette

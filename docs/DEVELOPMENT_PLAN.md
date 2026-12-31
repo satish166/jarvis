@@ -18,7 +18,7 @@ Inspected on host before implementation:
 
 ## 2. Architecture Overview
 
-Modular package design under `/home/toxsl/Desktop/jarvis`:
+Modular package design under `<workspace>/jarvis`:
 - `config/`: Configuration loading (`AppConfig`), secure `.env` secret handling, structured logging
 - `core/`: Assistant orchestrator, hardware auto-detection, AI manager, conversation memory, command router, event bus
 - `voice/`: Wake word (`openWakeWord`), STT (`faster-whisper` / `Vosk`), TTS (`Piper`), audio device manager

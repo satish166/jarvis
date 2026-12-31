@@ -13,8 +13,19 @@ __pycache__/
 .env.local
 data/config.json
 data/custom_commands.json
+data/mobile_pairing.json
 data/portal_token.json
 Launch_JARVIS.bat
+
+# Android companion build outputs
+mobile/android_companion/.gradle/
+mobile/android_companion/build/
+mobile/android_companion/app/build/
+mobile/android_companion/app/src/main/assets/webapp/
+mobile/android_companion/local.properties
+*.apk
+*.aab
+!releases/JarvisPhoneAgent.apk
 
 # Runtime logs, recordings & conversation history
 data/logs/*

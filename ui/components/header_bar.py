@@ -1,4 +1,4 @@
-"""Top HUD header bar with arc emblem, status pill, live clock, view tabs, and actions."""
+"""Floating Obsidian Glass top HUD header with segmented view capsule & isolated combat switch."""
 
 from __future__ import annotations
 
@@ -6,18 +6,19 @@ from datetime import datetime
 
 from PySide6.QtCore import QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from ui.components.hud_panel import HudPanel
 from ui.styles.theme import DISPLAY_FONT_FAMILY, MONO_FONT_FAMILY, HudPalette, get_palette, hex_rgba
 
 
 class _ArcEmblem(QWidget):
-    """Mini circular JARVIS arc-reactor emblem in top-left header."""
+    """Minimal glowing arc-reactor emblem in top-left header."""
 
     def __init__(self, palette: HudPalette, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
-        self.setFixedSize(36, 36)
+        self.setFixedSize(32, 32)
 
     def set_palette(self, palette: HudPalette) -> None:
         self._palette = palette
@@ -29,19 +30,29 @@ class _ArcEmblem(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         cx, cy = self.width() / 2.0, self.height() / 2.0
         accent = QColor(self._palette.accent_primary)
-        painter.setPen(QPen(accent, 1.8))
-        painter.drawEllipse(QPointF(cx, cy), 15.0, 15.0)
-        soft = QColor(accent)
-        soft.setAlpha(140)
-        painter.setPen(QPen(soft, 1.4, Qt.PenStyle.DashLine))
-        painter.drawEllipse(QPointF(cx, cy), 10.5, 10.5)
-        painter.setBrush(accent)
+        secondary = QColor(self._palette.accent_secondary)
+
+        halo = QColor(accent)
+        halo.setAlpha(46)
+        painter.setBrush(halo)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(QPointF(cx, cy), 4.2, 4.2)
+        painter.drawEllipse(QPointF(cx, cy), 15.0, 15.0)
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(accent, 1.6))
+        painter.drawEllipse(QPointF(cx, cy), 13.0, 13.0)
+        soft = QColor(secondary)
+        soft.setAlpha(170)
+        painter.setPen(QPen(soft, 1.2, Qt.PenStyle.DashLine))
+        painter.drawEllipse(QPointF(cx, cy), 8.6, 8.6)
+
+        painter.setBrush(QColor("#F4FAFF"))
+        painter.setPen(QPen(accent, 1.5))
+        painter.drawEllipse(QPointF(cx, cy), 3.4, 3.4)
 
 
-class HeaderBar(QWidget):
-    """Top command center HUD bar."""
+class HeaderBar(HudPanel):
+    """Sleek floating Obsidian Glass command bar."""
 
     view_changed = Signal(str)
     combat_toggled = Signal()
@@ -49,29 +60,31 @@ class HeaderBar(QWidget):
     settings_requested = Signal()
 
     def __init__(self, palette: HudPalette | None = None, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+        super().__init__(title="", badge="", palette=palette, parent=parent)
         self._palette = palette or get_palette("cyan")
-        self.setFixedHeight(64)
+        self._combat_active = False
+        self.setFixedHeight(56)
+        self._root_layout.setContentsMargins(14, 6, 14, 6)
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(8)
+        layout = QHBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
 
-        # Left brand + status + navigation tabs
+        # Brand + Live Status
         self._emblem = _ArcEmblem(self._palette)
         layout.addWidget(self._emblem)
 
         brand_col = QVBoxLayout()
         brand_col.setContentsMargins(0, 0, 0, 0)
-        brand_col.setSpacing(1)
+        brand_col.setSpacing(0)
         self._brand_title = QLabel("J.A.R.V.I.S")
         self._brand_title.setStyleSheet(
-            f"font-family: {DISPLAY_FONT_FAMILY}; font-size: 16px; font-weight: 800; "
-            f"letter-spacing: 3px; color: {self._palette.text_primary};"
+            f"font-family: {DISPLAY_FONT_FAMILY}; font-size: 15px; font-weight: 800; "
+            f"letter-spacing: 3.2px; color: {self._palette.text_primary};"
         )
-        self._brand_sub = QLabel("COMMAND CENTER")
+        self._brand_sub = QLabel("STARK COMMAND")
         self._brand_sub.setStyleSheet(
-            f"font-family: {MONO_FONT_FAMILY}; font-size: 9px; letter-spacing: 1.8px; "
+            f"font-family: {MONO_FONT_FAMILY}; font-size: 8.5px; letter-spacing: 1.8px; "
             f"color: {self._palette.accent_primary};"
         )
         brand_col.addWidget(self._brand_title)
@@ -83,7 +96,13 @@ class HeaderBar(QWidget):
         self._sys_status_pill.setObjectName("StatusPill")
         layout.addWidget(self._sys_status_pill)
 
-        # Navigation tabs
+        # Translucent Navigation Capsule
+        nav_capsule = QFrame()
+        nav_capsule.setObjectName("NavCapsule")
+        nav_row = QHBoxLayout(nav_capsule)
+        nav_row.setContentsMargins(4, 3, 4, 3)
+        nav_row.setSpacing(3)
+
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         self._nav_buttons: dict[str, QPushButton] = {}
@@ -96,28 +115,30 @@ class HeaderBar(QWidget):
             btn = QPushButton(label)
             btn.setObjectName("NavTabButton")
             btn.setCheckable(True)
+            btn.setFixedHeight(26)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             if view_key == "command":
                 btn.setChecked(True)
             btn.clicked.connect(lambda _checked=False, k=view_key: self.view_changed.emit(k))
             self._nav_group.addButton(btn)
             self._nav_buttons[view_key] = btn
-            layout.addWidget(btn)
+            nav_row.addWidget(btn)
+        layout.addWidget(nav_capsule)
 
         layout.addStretch(1)
 
-        # Center-right live HUD clock & date (Ref 1 + Ref 2)
+        # Center Date & Digital Clock
         clock_col = QVBoxLayout()
         clock_col.setContentsMargins(0, 0, 0, 0)
         clock_col.setSpacing(0)
         self._date_lbl = QLabel("")
         self._date_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._date_lbl.setStyleSheet(
-            f"font-size: 11px; color: {self._palette.text_secondary}; letter-spacing: 0.6px;"
+            f"font-size: 10px; color: {self._palette.text_secondary}; letter-spacing: 0.8px;"
         )
         self._time_lbl = QLabel("")
         self._time_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        time_font = QFont(MONO_FONT_FAMILY.split(",")[0].strip(), 16, QFont.Weight.Bold)
+        time_font = QFont(MONO_FONT_FAMILY.split(",")[0].strip(), 14, QFont.Weight.Bold)
         self._time_lbl.setFont(time_font)
         self._time_lbl.setStyleSheet(f"color: {self._palette.accent_primary};")
         clock_col.addWidget(self._date_lbl)
@@ -126,22 +147,25 @@ class HeaderBar(QWidget):
 
         layout.addStretch(1)
 
-        # Right action controls
+        # Right Action Strip
         self._combat_btn = QPushButton("⚡ COMBAT")
-        self._combat_btn.setToolTip("Toggle Stark Combat Red Protocol HUD")
+        self._combat_btn.setToolTip("Toggle isolated crimson glow on center AI Core")
         self._combat_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._combat_btn.setFixedHeight(28)
         self._combat_btn.clicked.connect(self.combat_toggled.emit)
         layout.addWidget(self._combat_btn)
 
         self._fullscreen_btn = QPushButton("[ ] FULLSCREEN")
         self._fullscreen_btn.setToolTip("Toggle Fullscreen Command Center (F11)")
         self._fullscreen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._fullscreen_btn.setFixedHeight(28)
         self._fullscreen_btn.clicked.connect(self.fullscreen_requested.emit)
         layout.addWidget(self._fullscreen_btn)
 
         self._settings_btn = QPushButton("◈ SETTINGS")
         self._settings_btn.setToolTip("Open JARVIS Configuration")
         self._settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._settings_btn.setFixedHeight(28)
         self._settings_btn.clicked.connect(self.settings_requested.emit)
         layout.addWidget(self._settings_btn)
 
@@ -150,24 +174,46 @@ class HeaderBar(QWidget):
         self._operator_pill.setToolTip("Operator • Local Session")
         layout.addWidget(self._operator_pill)
 
+        self.body_layout.addLayout(layout)
         self.update_clock()
 
     def set_palette(self, palette: HudPalette) -> None:
+        super().set_palette(palette)
         self._palette = palette
         self._emblem.set_palette(palette)
+        self._brand_title.setStyleSheet(
+            f"font-family: {DISPLAY_FONT_FAMILY}; font-size: 15px; font-weight: 800; "
+            f"letter-spacing: 3.2px; color: {palette.text_primary};"
+        )
         self._brand_sub.setStyleSheet(
-            f"font-family: {MONO_FONT_FAMILY}; font-size: 9px; letter-spacing: 1.8px; "
+            f"font-family: {MONO_FONT_FAMILY}; font-size: 8.5px; letter-spacing: 1.8px; "
             f"color: {palette.accent_primary};"
         )
+        self._date_lbl.setStyleSheet(
+            f"font-size: 10px; color: {palette.text_secondary}; letter-spacing: 0.8px;"
+        )
         self._time_lbl.setStyleSheet(f"color: {palette.accent_primary};")
+        self._apply_combat_button_style()
 
     def set_active_view(self, view_key: str) -> None:
         btn = self._nav_buttons.get(view_key)
         if btn is not None:
             btn.setChecked(True)
 
+    def _apply_combat_button_style(self) -> None:
+        if self._combat_active:
+            self._combat_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(255, 42, 77, 46); color: #FF6B81; "
+                "border: 1px solid rgba(255, 42, 77, 175); border-radius: 9px; padding: 4px 10px; font-weight: 700; }"
+                "QPushButton:hover { background-color: rgba(255, 42, 77, 72); color: #FFFFFF; }"
+            )
+        else:
+            self._combat_btn.setStyleSheet("")
+
     def set_combat_state(self, is_combat: bool) -> None:
+        self._combat_active = is_combat
         self._combat_btn.setText("⚡ NORMAL" if is_combat else "⚡ COMBAT")
+        self._apply_combat_button_style()
 
     def set_fullscreen_state(self, is_fullscreen: bool) -> None:
         self._fullscreen_btn.setText("[▪] WINDOWED" if is_fullscreen else "[ ] FULLSCREEN")
@@ -183,12 +229,12 @@ class HeaderBar(QWidget):
         self._sys_status_pill.setText(f"● {status_label}")
         self._sys_status_pill.setToolTip(f"System Status: {status_label}")
         self._sys_status_pill.setStyleSheet(
-            f"background-color: {hex_rgba(self._palette.accent_primary, 16)};"
-            f"border: 1px solid {color};"
-            f"border-radius: 11px;"
-            f"padding: 3px 10px;"
+            f"background-color: {hex_rgba(color, 20)};"
+            f"border: 1px solid {hex_rgba(color, 130)};"
+            f"border-radius: 10px;"
+            f"padding: 2px 9px;"
             f"font-family: {MONO_FONT_FAMILY};"
-            f"font-size: 11px;"
+            f"font-size: 10px;"
             f"font-weight: 700;"
             f"color: {color};"
         )

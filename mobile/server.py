@@ -1,0 +1,945 @@
+"""JARVIS Mobile Command Center Server & Real-Time Android Accessibility/ADB Bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import mimetypes
+import os
+import secrets
+import socket
+import threading
+import time
+import urllib.parse
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import websockets
+from websockets.asyncio.server import ServerConnection, serve as ws_serve
+
+from config.settings import DATA_DIR, JarvisSettings, has_gemini_api_key
+from core.assistant import JarvisAssistant
+from mobile.adb_controller import AdbBridge
+from mobile.phone_actions import (
+    APP_PACKAGES,
+    MobileActionPlan,
+    build_mobile_tools,
+    match_confirmation_intent,
+    parse_mobile_command,
+    plan_open_app,
+    plan_ui_navigation,
+)
+
+logger = logging.getLogger("jarvis.mobile.server")
+
+WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
+APK_RELEASE_PATH = Path(__file__).resolve().parent.parent / "releases" / "JarvisPhoneAgent.apk"
+APK_DEBUG_PATH = (
+    Path(__file__).resolve().parent
+    / "android_companion"
+    / "app"
+    / "build"
+    / "outputs"
+    / "apk"
+    / "debug"
+    / "app-debug.apk"
+)
+
+
+def _resolve_apk_path() -> Path | None:
+    for cand in (APK_RELEASE_PATH, APK_DEBUG_PATH):
+        if cand.is_file():
+            return cand
+    return None
+DEFAULT_PAIRING_PATH = DATA_DIR / "mobile_pairing.json"
+
+MOBILE_SYSTEM_NOTE = (
+    "You are currently serving the J.A.R.V.I.S Mobile Companion Agent on the user's Android smartphone. "
+    "You have typed phone automation tools (`phone_open_app_tool`, `phone_whatsapp_message_tool`, "
+    "`phone_instagram_action_tool`, `phone_linkedin_action_tool`, `phone_ui_control_tool`, `phone_call_tool`) "
+    "that control WhatsApp, Instagram, LinkedIn, Phone, YouTube, Settings, and any installed Android app via "
+    "the Android Accessibility Service or ADB UIAutomator bridge.\n"
+    "Rules:\n"
+    "- Whenever the user asks to send a WhatsApp message, comment/post on Instagram, post/update profile on LinkedIn, "
+    "call someone, open a phone app, or scroll/tap/read the phone screen, ALWAYS call the corresponding `phone_*_tool`.\n"
+    "- External messages/posts/comments/calls automatically stage a 1-tap Confirmation Card for the user — tell the user concisely "
+    "that the preview card is ready on screen to tap Confirm."
+)
+
+
+@dataclass
+class PairingCredentials:
+    """Local PIN + Bearer token authenticating mobile browsers & Android companion APK."""
+
+    pin: str
+    token: str
+
+
+def load_or_create_pairing(path: Path | None = None) -> PairingCredentials:
+    """Load or atomically generate 6-digit PIN + 32-byte token with 0600 permissions."""
+    target = path or DEFAULT_PAIRING_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            pin = str(raw.get("pin", "")).strip()
+            token = str(raw.get("token", "")).strip()
+            if len(pin) == 6 and len(token) >= 24:
+                return PairingCredentials(pin=pin, token=token)
+        except Exception:
+            pass
+
+    creds = PairingCredentials(
+        pin=f"{secrets.randbelow(900000) + 100000:06d}",
+        token=secrets.token_urlsafe(24),
+    )
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"pin": creds.pin, "token": creds.token}, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(target)
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    return creds
+
+
+def detect_lan_ip() -> str:
+    """Discover host machine LAN IPv4 address for phone pairing on the same Wi-Fi."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+@dataclass
+class AndroidCompanionSession:
+    """Connected Android Companion APK running JarvisAccessibilityService."""
+
+    device_id: str
+    device_name: str
+    android_version: str
+    accessibility_enabled: bool
+    battery_percent: int | None
+    installed_packages: list[str] = field(default_factory=list)
+    connected_at: str = ""
+    ws: ServerConnection | None = None
+
+
+class PhoneAgentCoordinator:
+    """Coordinates mobile AI brain queries, pending confirmation cards, and Android execution bridges."""
+
+    def __init__(
+        self,
+        assistant: JarvisAssistant | None,
+        settings: JarvisSettings,
+        adb: AdbBridge | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> None:
+        self._assistant = assistant
+        self._settings = settings
+        self._adb = adb or AdbBridge(getattr(settings, "adb_target", ""))
+        self._on_event = on_event
+        self._lock = threading.RLock()
+
+        self._pending_plans: dict[str, MobileActionPlan] = {}
+        self._recent_actions: deque[dict[str, Any]] = deque(maxlen=20)
+        self._recent_messages: deque[dict[str, Any]] = deque(maxlen=30)
+        self._latest_screen_nodes: list[dict[str, Any]] = []
+        self._combat_core = settings.hud_accent == "combat_red"
+
+        # Async bridge hooks assigned when WebSocket server starts
+        self._ws_loop: asyncio.AbstractEventLoop | None = None
+        self._client_sockets: set[ServerConnection] = set()
+        self._android_sessions: dict[str, AndroidCompanionSession] = {}
+        self._pending_rpc: dict[str, asyncio.Future[dict[str, Any]]] = {}
+
+    def attach_ws_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._ws_loop = loop
+
+    def _broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self._on_event is not None:
+            try:
+                self._on_event(event_type, payload)
+            except Exception:
+                pass
+        loop = self._ws_loop
+        if loop is None or loop.is_closed():
+            return
+        msg = json.dumps({"type": event_type, **payload})
+
+        async def _send_all() -> None:
+            dead: list[ServerConnection] = []
+            for ws in list(self._client_sockets):
+                try:
+                    await ws.send(msg)
+                except Exception:
+                    dead.append(ws)
+            for d in dead:
+                self._client_sockets.discard(d)
+
+        try:
+            asyncio.run_coroutine_threadsafe(_send_all(), loop)
+        except Exception:
+            pass
+
+    def set_combat_core(self, enabled: bool) -> bool:
+        with self._lock:
+            self._combat_core = bool(enabled)
+        self._broadcast("theme_change", {"combat_core": self._combat_core})
+        return self._combat_core
+
+    def bridge_status(self) -> dict[str, Any]:
+        with self._lock:
+            android_list = [
+                {
+                    "device_id": s.device_id,
+                    "device_name": s.device_name,
+                    "android_version": s.android_version,
+                    "accessibility_enabled": s.accessibility_enabled,
+                    "battery_percent": s.battery_percent,
+                    "installed_count": len(s.installed_packages),
+                    "connected_at": s.connected_at,
+                }
+                for s in self._android_sessions.values()
+            ]
+            adb_devices = self._adb.list_devices()
+            mode = (
+                "accessibility_apk"
+                if any(s.accessibility_enabled for s in self._android_sessions.values())
+                else ("android_apk_no_acc" if android_list else ("adb" if adb_devices else "standby"))
+            )
+            return {
+                "mode": mode,
+                "android_devices": android_list,
+                "adb_available": self._adb.is_available(),
+                "adb_devices": adb_devices,
+                "combat_core": self._combat_core,
+                "ai_provider": self._settings.ai_provider,
+                "ai_model": (
+                    self._settings.gemini_model
+                    if self._settings.ai_provider == "gemini"
+                    else self._settings.ollama_model
+                ),
+                "gemini_configured": has_gemini_api_key(),
+                "pending_actions": [p.to_dict() for p in self._pending_plans.values()],
+                "recent_actions": list(self._recent_actions),
+                "latest_screen_nodes": self._latest_screen_nodes[:40],
+            }
+
+    def app_catalog(self) -> list[dict[str, str]]:
+        seen: set[str] = set()
+        items: list[dict[str, str]] = []
+        for _alias, (label, pkg) in APP_PACKAGES.items():
+            if pkg in seen:
+                continue
+            seen.add(pkg)
+            items.append({"name": label, "package": pkg})
+        return items
+
+    def recent_messages(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._recent_messages)
+
+    def _record_message(self, role: str, text: str, meta: str = "") -> None:
+        entry = {"role": role, "text": text, "meta": meta, "ts": time.strftime("%H:%M:%S")}
+        with self._lock:
+            self._recent_messages.append(entry)
+        self._broadcast("chat_message", entry)
+
+    def dispatch_plan(self, plan: MobileActionPlan) -> tuple[bool, str]:
+        """Execute a MobileActionPlan on Android Companion Accessibility Service or ADB."""
+        payload_steps = [s.to_dict() for s in plan.steps]
+
+        # Priority 1: Live Android Companion APK WebSocket session
+        target_session: AndroidCompanionSession | None = None
+        with self._lock:
+            for s in self._android_sessions.values():
+                if s.accessibility_enabled:
+                    target_session = s
+                    break
+            if target_session is None and self._android_sessions:
+                target_session = next(iter(self._android_sessions.values()))
+
+        if target_session is not None and target_session.ws is not None and self._ws_loop is not None:
+            if not target_session.accessibility_enabled and plan.action_type != "open_app":
+                plan.status = "awaiting_permission"
+                msg = (
+                    f"{target_session.device_name} is connected, but Accessibility permission is OFF. "
+                    "Enable Settings -> Accessibility -> JARVIS Phone Agent on your phone to allow UI control."
+                )
+                return False, msg
+
+            ok, msg, nodes = self._dispatch_over_android_ws(target_session, plan)
+            if nodes:
+                with self._lock:
+                    self._latest_screen_nodes = nodes
+                self._broadcast("screen_nodes", {"nodes": nodes[:40]})
+            plan.status = "executed" if ok else "failed"
+            with self._lock:
+                self._recent_actions.appendleft(plan.to_dict())
+            self._broadcast("action_updated", {"plan": plan.to_dict(), "ok": ok, "message": msg})
+            return ok, msg
+
+        # Priority 2: ADB Wireless / USB Bridge
+        if self._adb.list_devices():
+            ok, msg, nodes = self._adb.execute_steps(payload_steps)
+            if nodes:
+                node_dicts = [n.to_dict() for n in nodes]
+                with self._lock:
+                    self._latest_screen_nodes = node_dicts
+                self._broadcast("screen_nodes", {"nodes": node_dicts[:40]})
+            plan.status = "executed" if ok else "failed"
+            with self._lock:
+                self._recent_actions.appendleft(plan.to_dict())
+            self._broadcast("action_updated", {"plan": plan.to_dict(), "ok": ok, "message": msg})
+            return ok, msg
+
+        # Priority 3: Honest standby report — never claim action ran when no phone is connected!
+        plan.status = "awaiting_bridge"
+        with self._lock:
+            self._recent_actions.appendleft(plan.to_dict())
+        self._broadcast("action_updated", {"plan": plan.to_dict(), "ok": False, "message": "No phone connected"})
+        hint = (
+            f"Prepared `{plan.title}` ({plan.summary}), but no Android bridge is connected yet. "
+            "Open the LINK tab -> pair the Android JARVIS Companion APK or connect Wireless ADB (`<ip>:<port>`)."
+        )
+        return False, hint
+
+    def _dispatch_over_android_ws(
+        self,
+        session: AndroidCompanionSession,
+        plan: MobileActionPlan,
+        timeout: float = 20.0,
+    ) -> tuple[bool, str, list[dict[str, Any]]]:
+        loop = self._ws_loop
+        ws = session.ws
+        if loop is None or ws is None:
+            return False, "Android WebSocket disconnected", []
+
+        rpc_id = plan.action_id
+        packet = json.dumps({"type": "execute_plan", "action_id": rpc_id, "plan": plan.to_dict()})
+
+        async def _send_and_wait() -> dict[str, Any]:
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            self._pending_rpc[rpc_id] = fut
+            try:
+                await ws.send(packet)
+                return await asyncio.wait_for(fut, timeout=timeout)
+            finally:
+                self._pending_rpc.pop(rpc_id, None)
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(_send_and_wait(), loop)
+            res = future.result(timeout=timeout + 2.0)
+            ok = bool(res.get("ok", False))
+            msg = str(res.get("message") or ("Executed on phone" if ok else "Android step failed"))
+            nodes = list(res.get("nodes") or [])
+            return ok, msg, nodes
+        except Exception as exc:
+            return False, f"Android execution timeout/error: {exc}", []
+
+    def confirm_action(
+        self,
+        action_id: str,
+        edited_payload: str | None = None,
+        edited_target: str | None = None,
+    ) -> tuple[bool, str, MobileActionPlan | None]:
+        with self._lock:
+            plan = self._pending_plans.pop(action_id, None)
+        if plan is None:
+            return False, "No pending confirmation action found (may have expired or already run).", None
+
+        if edited_target is not None and edited_target.strip():
+            plan.target = edited_target.strip()
+        if edited_payload is not None and edited_payload.strip():
+            plan.payload_text = edited_payload.strip()
+            for step in plan.steps:
+                if step.op == "find_input" and "text" in step.params:
+                    # Preserve contact search query on WhatsApp search input, update final content box
+                    queries = [str(q).lower() for q in (step.params.get("queries") or [])]
+                    if any(q in ("message", "type a message", "add a comment", "write a caption", "caption", "share your thoughts", "headline", "about") for q in queries) or "search" not in " ".join(queries):
+                        step.params["text"] = plan.payload_text
+        if plan.action_type == "whatsapp_send":
+            plan.summary = f"To {plan.target}: \"{plan.payload_text}\""
+        elif plan.action_type == "instagram_comment":
+            plan.summary = f"Target: {plan.target} | Comment: \"{plan.payload_text}\""
+        elif plan.action_type in ("instagram_post", "linkedin_post"):
+            plan.summary = f"{plan.app_name} content: \"{plan.payload_text}\""
+        elif plan.action_type == "linkedin_profile_update":
+            plan.summary = f"Set {plan.target} -> \"{plan.payload_text}\""
+
+        ok, msg = self.dispatch_plan(plan)
+        reply = f"Done on {plan.app_name}: {msg}" if ok else msg
+        self._record_message("assistant", reply, meta="PHONE EXECUTED" if ok else "BRIDGE STANDBY")
+        return ok, reply, plan
+
+    def cancel_action(self, action_id: str) -> tuple[bool, str, MobileActionPlan | None]:
+        with self._lock:
+            plan = self._pending_plans.pop(action_id, None)
+        if plan is None:
+            return False, "Action already cleared.", None
+        plan.status = "cancelled"
+        with self._lock:
+            self._recent_actions.appendleft(plan.to_dict())
+        self._broadcast("action_updated", {"plan": plan.to_dict(), "ok": False, "message": "Cancelled by user"})
+        reply = f"Cancelled: {plan.title}."
+        self._record_message("assistant", reply, meta="CANCELLED")
+        return True, reply, plan
+
+    def process_command(self, raw_text: str) -> dict[str, Any]:
+        """Process voice or typed command from the mobile HUD."""
+        text = raw_text.strip()
+        if not text:
+            return {"reply": "", "pending_actions": [], "executed": False}
+
+        self._record_message("user", text)
+        lower = text.lower().strip()
+
+        # Combat mode toggle from mobile voice/chat ("activate red mode" / "combat mode")
+        if any(p in lower for p in ("red mode", "combat mode", "combat protocol", "lal mode")):
+            self.set_combat_core(True)
+            reply = "Combat protocol engaged. Center JARVIS core switched to crimson."
+            self._record_message("assistant", reply, meta="COMBAT CORE")
+            return {"reply": reply, "combat_core": True, "pending_actions": [], "executed": False}
+        if any(p in lower for p in ("normal mode", "cyan mode", "disengage combat")):
+            self.set_combat_core(False)
+            reply = "Combat protocol disengaged. Obsidian Cyan restored."
+            self._record_message("assistant", reply, meta="CORE CYAN")
+            return {"reply": reply, "combat_core": False, "pending_actions": [], "executed": False}
+
+        # Confirm / cancel single most recent pending mobile action via natural voice/text ("yes bhejdo", "haan", "naa")
+        with self._lock:
+            pending_list = list(self._pending_plans.values())
+        if pending_list:
+            latest = pending_list[-1]
+            confirm_intent = match_confirmation_intent(text)
+            if confirm_intent is True:
+                ok, reply, plan = self.confirm_action(latest.action_id)
+                remaining = [p.to_dict() for p in self._pending_plans.values()]
+                return {
+                    "reply": reply,
+                    "pending_actions": remaining,
+                    "await_voice_confirm": bool(remaining),
+                    "executed": ok,
+                    "plan": plan.to_dict() if plan else None,
+                }
+            if confirm_intent is False:
+                _ok, reply, plan = self.cancel_action(latest.action_id)
+                remaining = [p.to_dict() for p in self._pending_plans.values()]
+                return {
+                    "reply": reply,
+                    "pending_actions": remaining,
+                    "await_voice_confirm": bool(remaining),
+                    "executed": False,
+                    "plan": plan.to_dict() if plan else None,
+                }
+
+        # Deterministic multilingual phone automation router
+        route = parse_mobile_command(text)
+        if route.handled and route.plan is not None:
+            plan = route.plan
+            if plan.requires_confirmation:
+                with self._lock:
+                    self._pending_plans[plan.action_id] = plan
+                self._broadcast("action_pending", {"plan": plan.to_dict(), "await_voice_confirm": True})
+                self._record_message("assistant", route.reply, meta="CONFIRMATION REQUIRED")
+                return {
+                    "reply": route.reply,
+                    "pending_actions": [plan.to_dict()],
+                    "await_voice_confirm": True,
+                    "executed": False,
+                    "plan": plan.to_dict(),
+                }
+            ok, exec_msg = self.dispatch_plan(plan)
+            final_reply = f"{route.reply} ({exec_msg})" if ok else exec_msg
+            self._record_message("assistant", final_reply, meta="PHONE ACTION" if ok else "BRIDGE STANDBY")
+            return {
+                "reply": final_reply,
+                "pending_actions": [],
+                "await_voice_confirm": False,
+                "executed": ok,
+                "plan": plan.to_dict(),
+            }
+
+        # Fallback to AI Brain (Gemini + Ollama) with mobile tools bound!
+        if self._assistant is None:
+            reply = "AI Brain offline in standalone bridge mode. Connect Desktop JARVIS assistant for conversational AI."
+            self._record_message("assistant", reply, meta="OFFLINE")
+            return {"reply": reply, "pending_actions": [], "executed": False}
+
+        self._broadcast("state_change", {"state": "THINKING"})
+        staged_plans: list[MobileActionPlan] = []
+        mobile_tools = build_mobile_tools(staged_plans)
+        history = self._assistant.memory.get_window_turns()
+        runtime_ctx = self._assistant.build_runtime_context()
+
+        self._assistant.memory.add_user_message(text)
+        ai_resp = self._assistant.ai_manager.generate(
+            text,
+            history=history,
+            runtime_context=runtime_ctx,
+            extra_tools=mobile_tools,
+            extra_system_note=MOBILE_SYSTEM_NOTE,
+        )
+        if ai_resp.provider == "offline":
+            self._assistant.memory.pop_last_turn_if_user()
+        else:
+            self._assistant.memory.add_assistant_message(
+                ai_resp.text,
+                provider=ai_resp.provider,
+                model=ai_resp.model,
+                fallback_used=ai_resp.fallback_used,
+            )
+
+        self._broadcast("state_change", {"state": "IDLE"})
+
+        staged_pending: list[dict[str, Any]] = []
+        executed_any = False
+        extra_notes: list[str] = []
+        for p in staged_plans:
+            if p.requires_confirmation:
+                with self._lock:
+                    self._pending_plans[p.action_id] = p
+                self._broadcast("action_pending", {"plan": p.to_dict()})
+                staged_pending.append(p.to_dict())
+            else:
+                ok, msg = self.dispatch_plan(p)
+                if ok:
+                    executed_any = True
+                extra_notes.append(msg)
+
+        final_reply = ai_resp.text
+        if extra_notes and not any(n in final_reply for n in extra_notes):
+            final_reply = f"{final_reply}\n({'; '.join(extra_notes)})" if final_reply else "; ".join(extra_notes)
+
+        self._record_message("assistant", final_reply, meta=f"{ai_resp.provider.upper()}/{ai_resp.model}")
+        return {
+            "reply": final_reply,
+            "provider": ai_resp.provider,
+            "model": ai_resp.model,
+            "pending_actions": staged_pending,
+            "await_voice_confirm": bool(staged_pending),
+            "executed": executed_any,
+        }
+
+
+class JarvisMobileServer:
+    """Hosts the Obsidian Mobile PWA HTTP API (`port`) + bidirectional WebSocket Bridge (`ws_port`)."""
+
+    def __init__(
+        self,
+        coordinator: PhoneAgentCoordinator,
+        host: str = "0.0.0.0",
+        http_port: int = 8765,
+        ws_port: int | None = None,
+        pairing_path: Path | None = None,
+    ) -> None:
+        self.coordinator = coordinator
+        self.host = host
+        self._requested_http_port = http_port
+        self._requested_ws_port = ws_port
+        self.credentials = load_or_create_pairing(pairing_path)
+
+        self._httpd: ThreadingHTTPServer | None = None
+        self._http_thread: threading.Thread | None = None
+        self._ws_loop: asyncio.AbstractEventLoop | None = None
+        self._ws_thread: threading.Thread | None = None
+        self._ws_stop_event: asyncio.Event | None = None
+
+        self.http_port: int = 0
+        self.ws_port: int = 0
+        self._running = False
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def lan_url(self) -> str:
+        ip = detect_lan_ip()
+        return f"http://{ip}:{self.http_port}/?token={self.credentials.token}"
+
+    def local_url(self) -> str:
+        return f"http://127.0.0.1:{self.http_port}/?token={self.credentials.token}"
+
+    def _is_authorized(self, headers: Any, query: dict[str, list[str]]) -> bool:
+        auth = str(headers.get("Authorization", "")).strip()
+        if auth.startswith("Bearer "):
+            tok = auth[7:].strip()
+            if secrets.compare_digest(tok, self.credentials.token):
+                return True
+        tok_q = (query.get("token") or [""])[0].strip()
+        if tok_q and secrets.compare_digest(tok_q, self.credentials.token):
+            return True
+        pin_q = (query.get("pin") or [""])[0].strip()
+        if pin_q and secrets.compare_digest(pin_q, self.credentials.pin):
+            return True
+        return False
+
+    def start(self) -> tuple[int, int]:
+        if self._running:
+            return self.http_port, self.ws_port
+
+        server_ref = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                logger.debug("Mobile HTTP: " + format, *args)
+
+            def _send_json(self, code: int, data: dict[str, Any]) -> None:
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _read_json_body(self) -> dict[str, Any]:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length <= 0 or length > 262_144:
+                    return {}
+                raw = self.rfile.read(length)
+                try:
+                    val = json.loads(raw.decode("utf-8"))
+                    return val if isinstance(val, dict) else {}
+                except Exception:
+                    return {}
+
+            def _serve_static(self, rel_path: str) -> None:
+                target = (WEBAPP_DIR / rel_path).resolve()
+                if not str(target).startswith(str(WEBAPP_DIR.resolve())) or not target.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                    return
+                mime, _ = mimetypes.guess_type(str(target))
+                if rel_path.endswith(".webmanifest"):
+                    mime = "application/manifest+json"
+                data = target.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8" if str(mime).startswith("text/") or "json" in str(mime) or "javascript" in str(mime) else str(mime or "application/octet-stream"))
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+                query = urllib.parse.parse_qs(parsed.query)
+
+                static_map = {
+                    "/": "index.html",
+                    "/index.html": "index.html",
+                    "/styles.css": "styles.css",
+                    "/app.js": "app.js",
+                    "/manifest.webmanifest": "manifest.webmanifest",
+                    "/sw.js": "sw.js",
+                    "/icon.svg": "icon.svg",
+                }
+                if path in static_map:
+                    self._serve_static(static_map[path])
+                    return
+
+                if path == "/api/health":
+                    self._send_json(HTTPStatus.OK, {"status": "ok", "service": "jarvis-mobile"})
+                    return
+
+                if not server_ref._is_authorized(self.headers, query):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing pairing token/PIN"})
+                    return
+
+                if path == "/download/jarvis-phone-agent.apk":
+                    apk_path = _resolve_apk_path()
+                    if apk_path is None:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"error": "APK not compiled yet. Build mobile/android_companion first."},
+                        )
+                        return
+                    apk_bytes = apk_path.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/vnd.android.package-archive")
+                    self.send_header("Content-Disposition", 'attachment; filename="JarvisPhoneAgent.apk"')
+                    self.send_header("Content-Length", str(len(apk_bytes)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(apk_bytes)
+                    return
+
+                if path == "/api/bootstrap":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ws_port": server_ref.ws_port,
+                            "apk_ready": _resolve_apk_path() is not None,
+                            "bridge": server_ref.coordinator.bridge_status(),
+                            "apps": server_ref.coordinator.app_catalog(),
+                            "messages": server_ref.coordinator.recent_messages(),
+                        },
+                    )
+                    return
+
+                if path == "/api/status":
+                    self._send_json(HTTPStatus.OK, server_ref.coordinator.bridge_status())
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+                query = urllib.parse.parse_qs(parsed.query)
+                body = self._read_json_body()
+
+                if path == "/api/pair":
+                    pin = str(body.get("pin", "")).strip()
+                    tok = str(body.get("token", "")).strip()
+                    if (pin and secrets.compare_digest(pin, server_ref.credentials.pin)) or (
+                        tok and secrets.compare_digest(tok, server_ref.credentials.token)
+                    ):
+                        self._send_json(HTTPStatus.OK, {"ok": True, "token": server_ref.credentials.token})
+                    else:
+                        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Invalid PIN or pairing token"})
+                    return
+
+                if not server_ref._is_authorized(self.headers, query):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                    return
+
+                if path == "/api/chat":
+                    text = str(body.get("text", "")).strip()
+                    result = server_ref.coordinator.process_command(text)
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if path == "/api/confirm":
+                    aid = str(body.get("action_id", "")).strip()
+                    edited_text = body.get("payload_text")
+                    edited_target = body.get("target")
+                    ok, reply, plan = server_ref.coordinator.confirm_action(
+                        aid,
+                        edited_payload=str(edited_text) if edited_text is not None else None,
+                        edited_target=str(edited_target) if edited_target is not None else None,
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": ok, "reply": reply, "plan": plan.to_dict() if plan else None},
+                    )
+                    return
+
+                if path == "/api/cancel":
+                    aid = str(body.get("action_id", "")).strip()
+                    ok, reply, plan = server_ref.coordinator.cancel_action(aid)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": ok, "reply": reply, "plan": plan.to_dict() if plan else None},
+                    )
+                    return
+
+                if path == "/api/app/launch":
+                    app_q = str(body.get("app", "")).strip()
+                    if not app_q:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing app name/package"})
+                        return
+                    plan = plan_open_app(app_q)
+                    ok, msg = server_ref.coordinator.dispatch_plan(plan)
+                    self._send_json(HTTPStatus.OK, {"ok": ok, "message": msg, "plan": plan.to_dict()})
+                    return
+
+                if path == "/api/screen/refresh":
+                    plan = plan_ui_navigation("read_screen")
+                    ok, msg = server_ref.coordinator.dispatch_plan(plan)
+                    status = server_ref.coordinator.bridge_status()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": ok, "message": msg, "nodes": status.get("latest_screen_nodes", [])},
+                    )
+                    return
+
+                if path == "/api/adb/connect":
+                    endpoint = str(body.get("endpoint", "")).strip()
+                    ok, msg = server_ref.coordinator._adb.connect_wireless(endpoint)
+                    server_ref.coordinator._broadcast("bridge_status", server_ref.coordinator.bridge_status())
+                    self._send_json(HTTPStatus.OK, {"ok": ok, "message": msg, "bridge": server_ref.coordinator.bridge_status()})
+                    return
+
+                if path == "/api/theme":
+                    combat = bool(body.get("combat_core", False))
+                    state = server_ref.coordinator.set_combat_core(combat)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "combat_core": state})
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint"})
+
+        class _ReusableHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        # Bind HTTP server (fall back cleanly to ephemeral port if requested port is busy)
+        try:
+            self._httpd = _ReusableHTTPServer((self.host, self._requested_http_port), _Handler)
+        except OSError:
+            self._httpd = _ReusableHTTPServer((self.host, 0), _Handler)
+        self.http_port = int(self._httpd.server_address[1])
+
+        self._http_thread = threading.Thread(
+            target=self._httpd.serve_forever,
+            name="jarvis-mobile-http",
+            daemon=True,
+        )
+        self._http_thread.start()
+
+        # Start WebSocket server thread for realtime mobile clients & Android Accessibility agent
+        ws_ready = threading.Event()
+        requested_ws = (
+            self._requested_ws_port
+            if self._requested_ws_port is not None
+            else (self.http_port + 1 if self._requested_http_port != 0 else 0)
+        )
+
+        def _ws_runner() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            self._ws_loop = loop
+            self._ws_stop_event = asyncio.Event()
+            self.coordinator.attach_ws_loop(loop)
+
+            async def _ws_handler(websocket: ServerConnection) -> None:
+                req_path = websocket.request.path if websocket.request else "/"
+                parsed = urllib.parse.urlparse(req_path)
+                query = urllib.parse.parse_qs(parsed.query)
+                headers = websocket.request.headers if websocket.request else {}
+                if not self._is_authorized(headers, query):
+                    await websocket.close(code=4001, reason="Unauthorized pairing token")
+                    return
+
+                if parsed.path == "/ws/android":
+                    await self._handle_android_socket(websocket)
+                else:
+                    await self._handle_client_socket(websocket)
+
+            async def _serve_main() -> None:
+                try:
+                    ws_server = await ws_serve(_ws_handler, self.host, requested_ws)
+                except OSError:
+                    ws_server = await ws_serve(_ws_handler, self.host, 0)
+                try:
+                    socks = ws_server.sockets or []
+                    self.ws_port = int(socks[0].getsockname()[1]) if socks else 0
+                    ws_ready.set()
+                    assert self._ws_stop_event is not None
+                    await self._ws_stop_event.wait()
+                finally:
+                    ws_server.close()
+                    await ws_server.wait_closed()
+
+            try:
+                loop.run_until_complete(_serve_main())
+            finally:
+                loop.close()
+
+        self._ws_thread = threading.Thread(target=_ws_runner, name="jarvis-mobile-ws", daemon=True)
+        self._ws_thread.start()
+        ws_ready.wait(timeout=5.0)
+
+        self._running = True
+        logger.info("JARVIS Mobile Bridge active: HTTP=%d, WS=%d", self.http_port, self.ws_port)
+        return self.http_port, self.ws_port
+
+    async def _handle_client_socket(self, websocket: ServerConnection) -> None:
+        self.coordinator._client_sockets.add(websocket)
+        try:
+            await websocket.send(
+                json.dumps({"type": "bridge_status", **self.coordinator.bridge_status()})
+            )
+            async for raw in websocket:
+                try:
+                    msg = json.loads(raw) if isinstance(raw, str) else {}
+                except json.JSONDecodeError:
+                    continue
+                mtype = str(msg.get("type", ""))
+                if mtype == "ping":
+                    await websocket.send(json.dumps({"type": "pong"}))
+                elif mtype == "set_combat":
+                    self.coordinator.set_combat_core(bool(msg.get("combat_core", False)))
+        finally:
+            self.coordinator._client_sockets.discard(websocket)
+
+    async def _handle_android_socket(self, websocket: ServerConnection) -> None:
+        device_id = f"android_{id(websocket)}"
+        try:
+            async for raw in websocket:
+                try:
+                    msg = json.loads(raw) if isinstance(raw, str) else {}
+                except json.JSONDecodeError:
+                    continue
+                mtype = str(msg.get("type", ""))
+                if mtype == "register":
+                    device_id = str(msg.get("device_id") or device_id)
+                    session = AndroidCompanionSession(
+                        device_id=device_id,
+                        device_name=str(msg.get("device_name") or "Android Phone"),
+                        android_version=str(msg.get("android_version") or ""),
+                        accessibility_enabled=bool(msg.get("accessibility_enabled", False)),
+                        battery_percent=msg.get("battery_percent"),
+                        installed_packages=list(msg.get("installed_packages") or []),
+                        connected_at=time.strftime("%H:%M:%S"),
+                        ws=websocket,
+                    )
+                    with self.coordinator._lock:
+                        self.coordinator._android_sessions[device_id] = session
+                    self.coordinator._broadcast("bridge_status", self.coordinator.bridge_status())
+                    await websocket.send(json.dumps({"type": "registered", "device_id": device_id}))
+                elif mtype == "screen_nodes":
+                    nodes = list(msg.get("nodes") or [])
+                    with self.coordinator._lock:
+                        self.coordinator._latest_screen_nodes = nodes
+                    self.coordinator._broadcast("screen_nodes", {"nodes": nodes[:40]})
+                elif mtype == "execution_result":
+                    aid = str(msg.get("action_id") or "")
+                    fut = self.coordinator._pending_rpc.get(aid)
+                    if fut is not None and not fut.done():
+                        fut.set_result(msg)
+                elif mtype == "heartbeat":
+                    with self.coordinator._lock:
+                        sess = self.coordinator._android_sessions.get(device_id)
+                        if sess is not None:
+                            sess.accessibility_enabled = bool(msg.get("accessibility_enabled", sess.accessibility_enabled))
+                            sess.battery_percent = msg.get("battery_percent", sess.battery_percent)
+                    self.coordinator._broadcast("bridge_status", self.coordinator.bridge_status())
+        finally:
+            with self.coordinator._lock:
+                self.coordinator._android_sessions.pop(device_id, None)
+            self.coordinator._broadcast("bridge_status", self.coordinator.bridge_status())
+
+    def stop(self) -> None:
+        if not self._running:
+            return
+        self._running = False
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+                self._httpd.server_close()
+            except Exception:
+                pass
+            self._httpd = None
+        if self._ws_loop is not None and self._ws_stop_event is not None and not self._ws_loop.is_closed():
+            try:
+                self._ws_loop.call_soon_threadsafe(self._ws_stop_event.set)
+            except Exception:
+                pass
+        if self._ws_thread is not None and self._ws_thread.is_alive():
+            self._ws_thread.join(timeout=2.0)
+        logger.info("JARVIS Mobile Bridge stopped cleanly.")

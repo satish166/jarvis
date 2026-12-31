@@ -50,6 +50,9 @@ class JarvisSettings:
     camera_source: str = "auto"
     gesture_sensitivity: float = 0.65
     air_mouse_enabled: bool = False
+    mobile_bridge_enabled: bool = True
+    mobile_bridge_port: int = 8765
+    adb_target: str = ""
     launch_fullscreen: bool = False
     autostart_enabled: bool = False
     hud_accent: str = "cyan"
@@ -141,6 +144,7 @@ def load_settings() -> JarvisSettings:
     merged["animation_fps"] = max(15, min(60, int(merged["animation_fps"])))
     merged["speech_speed"] = max(0.6, min(1.8, float(merged["speech_speed"])))
     merged["gesture_sensitivity"] = max(0.2, min(1.0, float(merged["gesture_sensitivity"])))
+    merged["mobile_bridge_port"] = max(1024, min(65535, int(merged["mobile_bridge_port"])))
     return JarvisSettings(**merged)
 
 

@@ -10,14 +10,18 @@ from PySide6.QtCore import QObject, QPointF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QKeySequence, QPainter, QPen, QPixmap, QRadialGradient, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
+    QPushButton,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
+from PySide6.QtGui import QGuiApplication
 
 from automation.media_control import control_media
 from automation.system_control import list_top_processes
@@ -28,6 +32,9 @@ from core.conversation import ConversationMemory, ConversationTurn
 from core.desktop_integration import set_autostart_enabled
 from core.event_manager import AssistantState
 from core.hardware import HardwareProfile, detect_hardware
+from mobile.adb_controller import AdbBridge
+from mobile.phone_actions import match_confirmation_intent, parse_mobile_command
+from mobile.server import JarvisMobileServer, PhoneAgentCoordinator
 from monitoring.system_monitor import SystemMonitor, SystemSnapshot
 from ui.components.bottom_dock import BottomDock
 from ui.components.center_panel import CenterPanel
@@ -146,14 +153,15 @@ class _HardwareMatrixView(QWidget):
 
 
 class _HudCanvas(QWidget):
-    """Root background painter providing cached deep navy radial glow and HUD micro-grid."""
+    """Root background painter providing cached Obsidian deep-space aura and constellation dots."""
 
     def __init__(self, palette: HudPalette, show_grid: bool = True, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
         self._show_grid = show_grid
+        self._combat_core = False
         self._bg_cache: QPixmap | None = None
-        self._cached_size = (-1, -1)
+        self._cached_key: tuple[int, int, str, bool, bool] | None = None
 
     def set_palette(self, palette: HudPalette) -> None:
         self._palette = palette
@@ -165,34 +173,70 @@ class _HudCanvas(QWidget):
         self._bg_cache = None
         self.update()
 
+    def set_combat_core(self, enabled: bool) -> None:
+        if self._combat_core != enabled:
+            self._combat_core = enabled
+            self._bg_cache = None
+            self.update()
+
     def _ensure_cache(self) -> QPixmap:
         w, h = self.width(), self.height()
-        if self._bg_cache is not None and self._cached_size == (w, h):
+        key = (w, h, self._palette.name, self._show_grid, self._combat_core)
+        if self._bg_cache is not None and self._cached_key == key:
             return self._bg_cache
 
         pixmap = QPixmap(max(1, w), max(1, h))
         pixmap.fill(QColor(self._palette.bg_deep))
         painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        grad = QRadialGradient(QPointF(w * 0.5, h * 0.44), max(float(w), float(h)) * 0.72)
+        # Deep obsidian radial atmosphere
+        grad = QRadialGradient(QPointF(w * 0.5, h * 0.42), max(float(w), float(h)) * 0.72)
         grad.setColorAt(0.0, QColor(self._palette.bg_mid))
-        grad.setColorAt(0.6, QColor(self._palette.bg_deep))
+        grad.setColorAt(0.65, QColor(self._palette.bg_deep))
         grad.setColorAt(1.0, QColor(self._palette.bg_deep))
         painter.fillRect(pixmap.rect(), grad)
 
+        # Soft top aurora sheen under floating glass header
+        aurora = QRadialGradient(QPointF(w * 0.5, -h * 0.08), max(float(w), float(h)) * 0.55)
+        a0 = QColor(self._palette.accent_secondary)
+        a0.setAlpha(26)
+        a1 = QColor(self._palette.accent_primary)
+        a1.setAlpha(10)
+        aurora.setColorAt(0.0, a0)
+        aurora.setColorAt(0.45, a1)
+        aurora.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(pixmap.rect(), aurora)
+
+        # Focused subtle core halo strictly behind the center JARVIS orb
+        core_r = max(140.0, min(float(w), float(h)) * 0.27)
+        core_halo = QRadialGradient(QPointF(w * 0.5, h * 0.34), core_r)
+        hc = QColor("#FF2A4D" if self._combat_core else self._palette.accent_primary)
+        hc.setAlpha(36 if self._combat_core else 22)
+        core_halo.setColorAt(0.0, hc)
+        core_halo.setColorAt(0.55, QColor(hc.red(), hc.green(), hc.blue(), 10))
+        core_halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(pixmap.rect(), core_halo)
+
+        # Ultra-minimal constellation dot field (replaces legacy wireframe grid)
         if self._show_grid:
-            grid_color = QColor(self._palette.accent_primary)
-            grid_color.setAlpha(14)
-            painter.setPen(QPen(grid_color, 1.0))
-            step = 42
-            for x in range(0, w, step):
-                painter.drawLine(x, 0, x, h)
-            for y in range(0, h, step):
-                painter.drawLine(0, y, w, y)
+            dot_c = QColor(self._palette.accent_primary)
+            step = 34
+            painter.setPen(Qt.PenStyle.NoPen)
+            for x in range(step // 2, w, step):
+                for y in range(step // 2, h, step):
+                    nx = (x - w * 0.5) / max(1.0, w * 0.5)
+                    ny = (y - h * 0.45) / max(1.0, h * 0.55)
+                    falloff = max(0.0, 1.0 - (nx * nx + ny * ny) * 0.72)
+                    alpha = int(26 * falloff)
+                    if alpha > 2:
+                        dot_c.setAlpha(alpha)
+                        painter.setBrush(dot_c)
+                        painter.drawEllipse(QPointF(float(x), float(y)), 1.0, 1.0)
 
         painter.end()
         self._bg_cache = pixmap
-        self._cached_size = (w, h)
+        self._cached_key = key
         return pixmap
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -227,12 +271,25 @@ class JarvisDashboard(QMainWindow):
         )
         self._gesture_ctrl = GestureController(sensitivity=settings.gesture_sensitivity, parent=self)
         self._gesture_ctrl.set_camera_source(settings.camera_source)
+        self._mobile_adb = AdbBridge(settings.adb_target)
+        self._mobile_coordinator = PhoneAgentCoordinator(self._assistant, settings, adb=self._mobile_adb)
+        self._mobile_server: JarvisMobileServer | None = None
+        if settings.mobile_bridge_enabled:
+            try:
+                self._mobile_server = JarvisMobileServer(
+                    self._mobile_coordinator,
+                    http_port=settings.mobile_bridge_port,
+                )
+                self._mobile_server.start()
+            except Exception as exc:
+                logger.warning("Mobile bridge failed to start: %s", exc)
+                self._mobile_server = None
         self._sentence_acc = SentenceAccumulator()
         self._ai_thread: QThread | None = None
         self._ai_worker: _AIWorker | None = None
         self._ai_cancel_event: threading.Event | None = None
-        self._palette = get_palette(settings.hud_accent)
         self._pre_combat_accent = settings.hud_accent if settings.hud_accent != "combat_red" else "cyan"
+        self._palette = get_palette(self._pre_combat_accent if settings.hud_accent == "combat_red" else settings.hud_accent)
         self._paused = False
         self._command_history: list[str] = []
         self._mic_muted = False
@@ -247,8 +304,8 @@ class JarvisDashboard(QMainWindow):
         self.setCentralWidget(self._canvas)
 
         root = QVBoxLayout(self._canvas)
-        root.setContentsMargins(12, 8, 12, 10)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 10, 14, 12)
+        root.setSpacing(12)
 
         # Top HUD Bar
         self._header = HeaderBar(palette=self._palette)
@@ -267,7 +324,7 @@ class JarvisDashboard(QMainWindow):
         command_page = QWidget()
         cmd_layout = QHBoxLayout(command_page)
         cmd_layout.setContentsMargins(0, 0, 0, 0)
-        cmd_layout.setSpacing(12)
+        cmd_layout.setSpacing(14)
 
         self._left_panel = LeftPanel(self._hardware, palette=self._palette)
         self._left_panel.setMinimumWidth(282)
@@ -290,9 +347,9 @@ class JarvisDashboard(QMainWindow):
         self._right_panel.rescan_cameras_requested.connect(self._on_rescan_cameras)
         self._right_panel.model_selected.connect(self._on_dashboard_model_selected)
 
-        cmd_layout.addWidget(self._left_panel, 2)
-        cmd_layout.addWidget(self._center_panel, 5)
-        cmd_layout.addWidget(self._right_panel, 2)
+        cmd_layout.addWidget(self._left_panel, 21)
+        cmd_layout.addWidget(self._center_panel, 56)
+        cmd_layout.addWidget(self._right_panel, 23)
         self._view_stack.addWidget(command_page)
 
         # Page 1: Vision & Stark Air Mouse Lab
@@ -345,8 +402,8 @@ class JarvisDashboard(QMainWindow):
         self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self._esc_shortcut.activated.connect(self._stop_generation)
 
-        # Apply QSS stylesheet & initial settings
-        self._apply_theme(self._palette)
+        # Apply QSS stylesheet & initial settings (honoring isolated Combat Core if saved)
+        self._apply_theme(get_palette(self._settings.hud_accent))
         self._center_panel.set_animations_enabled(self._settings.animations_enabled)
         self._wire_voice_manager()
         self._wire_wake_and_vision()
@@ -376,19 +433,31 @@ class JarvisDashboard(QMainWindow):
         self._anim_timer.setInterval(max(16, int(1000 / fps)))
 
     def _apply_theme(self, palette: HudPalette) -> None:
-        self._palette = palette
+        is_combat_core = palette.name == "combat_red"
+        ui_palette = (
+            get_palette(self._pre_combat_accent or "cyan")
+            if is_combat_core
+            else palette
+        )
+        self._palette = ui_palette
         app = QApplication.instance()
         if app is not None:
-            app.setStyleSheet(build_stylesheet(palette))
-        self._canvas.set_palette(palette)
-        self._header.set_palette(palette)
-        self._left_panel.set_palette(palette)
-        self._center_panel.set_palette(palette)
-        self._right_panel.set_palette(palette)
-        self._bottom_dock.set_palette(palette)
-        self._vision_lab.set_palette(palette)
-        self._expanded_sys_panel.set_palette(palette)
-        self._hw_matrix.set_palette(palette)
+            app.setStyleSheet(build_stylesheet(ui_palette))
+        self._canvas.set_combat_core(is_combat_core)
+        self._canvas.set_palette(ui_palette)
+        self._header.set_palette(ui_palette)
+        self._header.set_combat_state(is_combat_core)
+        self._left_panel.set_palette(ui_palette)
+        self._center_panel.set_palette(ui_palette)
+        if is_combat_core:
+            self._center_panel.set_core_palette(palette)
+        if hasattr(self, "_mobile_coordinator"):
+            self._mobile_coordinator.set_combat_core(is_combat_core)
+        self._right_panel.set_palette(ui_palette)
+        self._bottom_dock.set_palette(ui_palette)
+        self._vision_lab.set_palette(ui_palette)
+        self._expanded_sys_panel.set_palette(ui_palette)
+        self._hw_matrix.set_palette(ui_palette)
 
     def _wire_voice_manager(self) -> None:
         vm = self._voice_manager
@@ -533,26 +602,29 @@ class JarvisDashboard(QMainWindow):
     def _toggle_combat_mode(self) -> None:
         if self._settings.hud_accent == "combat_red":
             target = self._pre_combat_accent or "cyan"
-            msg = "Combat protocol disengaged. Standard HUD restored."
+            msg = "Combat protocol disengaged. Center AI Core restored."
         else:
             self._pre_combat_accent = self._settings.hud_accent
             target = "combat_red"
-            msg = "Combat protocol engaged. Crimson HUD active."
+            msg = "Combat core engaged. Center JARVIS circle switched to Crimson."
         self._set_accent_theme(target)
         self._center_panel.add_message("JARVIS", msg)
 
     def _set_accent_theme(self, accent: str) -> None:
+        if accent != "combat_red":
+            self._pre_combat_accent = accent
         self._settings.hud_accent = accent
         save_settings(self._settings)
         palette = get_palette(accent)
         self._apply_theme(palette)
         self._header.set_combat_state(accent == "combat_red")
-        rgb_hex = palette.accent_primary.lstrip("#")
+        rgb_hex = self._palette.accent_primary.lstrip("#")
         self._gesture_ctrl.set_accent_rgb(
             (int(rgb_hex[0:2], 16), int(rgb_hex[2:4], 16), int(rgb_hex[4:6], 16))
         )
         self._right_panel.refresh_status(self._settings)
         self._refresh_telemetry()
+        self._sync_voice_status_ui()
 
     def bring_to_front_and_listen(self, start_mic: bool = True) -> None:
         """Raise/focus JARVIS window (e.g. via global Ctrl+J) and arm voice if ready."""
@@ -779,6 +851,8 @@ class JarvisDashboard(QMainWindow):
                 f"Ollama running={self._hardware.ollama_running} "
                 f"({', '.join(self._hardware.ollama_models) or 'none'}).",
             )
+        elif action_id == "mobile":
+            self._show_mobile_companion_dialog()
         elif action_id == "commands":
             self.open_settings(initial_tab=4)
         elif action_id == "mute":
@@ -794,6 +868,83 @@ class JarvisDashboard(QMainWindow):
             self.toggle_fullscreen()
         elif action_id == "settings":
             self.open_settings()
+
+    def _show_mobile_companion_dialog(self) -> None:
+        """Display Mobile PWA pairing URL, PIN, and Wireless ADB bridge controls."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("J.A.R.V.I.S Mobile Companion & Android Bridge")
+        dlg.resize(520, 360)
+        dlg.setStyleSheet(build_stylesheet(self._palette))
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(10)
+
+        hdr = QLabel("PHONE FULL-ACCESS COMPANION BRIDGE")
+        hdr.setObjectName("HudSectionTitle")
+        lay.addWidget(hdr)
+
+        if self._mobile_server is not None and self._mobile_server.is_running:
+            url = self._mobile_server.lan_url()
+            apk_url = url.replace("/?token=", "/download/jarvis-phone-agent.apk?token=")
+            pin = self._mobile_server.credentials.pin
+            ws_port = self._mobile_server.ws_port
+            status = self._mobile_coordinator.bridge_status()
+            info = QLabel(
+                f"1. Open this URL in Chrome on your Android phone (same Wi-Fi):\n"
+                f"   {url}\n"
+                f"   Direct APK Install URL: {apk_url}\n\n"
+                f"2. Or enter Server IP + 6-digit Pairing PIN: {pin}\n"
+                f"   Android Companion WebSocket Port: {ws_port}\n\n"
+                f"3. Active Bridge Mode: {str(status.get('mode', 'standby')).upper()}\n"
+                f"   APK Devices: {len(status.get('android_devices', []))}  |  ADB Devices: {len(status.get('adb_devices', []))}"
+            )
+            info.setWordWrap(True)
+            info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            lay.addWidget(info)
+
+            copy_btn = QPushButton("COPY MOBILE URL TO CLIPBOARD")
+            copy_btn.setObjectName("PrimaryHudButton")
+            copy_btn.clicked.connect(
+                lambda: QGuiApplication.clipboard() and QGuiApplication.clipboard().setText(url)
+            )
+            lay.addWidget(copy_btn)
+        else:
+            lay.addWidget(QLabel("Mobile Bridge server is disabled or failed to bind."))
+
+        adb_row = QHBoxLayout()
+        adb_inp = QLineEdit(self._settings.adb_target)
+        adb_inp.setPlaceholderText("Wireless ADB IP:Port (e.g. <phone-ip>:41235)")
+        adb_btn = QPushButton("CONNECT ADB")
+        adb_res = QLabel("")
+        adb_res.setObjectName("HudSecondary")
+        adb_res.setWordWrap(True)
+
+        def _connect_adb() -> None:
+            ep = adb_inp.text().strip()
+            self._settings.adb_target = ep
+            save_settings(self._settings)
+            ok, msg = self._mobile_adb.connect_wireless(ep)
+            adb_res.setText(msg)
+            self._right_panel.push_activity("OK" if ok else "WARN", msg)
+
+        adb_btn.clicked.connect(_connect_adb)
+        adb_row.addWidget(adb_inp, 1)
+        adb_row.addWidget(adb_btn)
+        lay.addLayout(adb_row)
+        lay.addWidget(adb_res)
+
+        note = QLabel(
+            "For full WhatsApp, Instagram & LinkedIn UI automation without PC USB: build "
+            "mobile/android_companion in Android Studio & enable Settings -> Accessibility -> JARVIS Phone Agent."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("HudMuted")
+        lay.addWidget(note)
+
+        close_btn = QPushButton("CLOSE")
+        close_btn.clicked.connect(dlg.accept)
+        lay.addWidget(close_btn)
+        dlg.exec()
 
     def _on_dashboard_model_selected(self, provider: str, model_name: str) -> None:
         self._settings.ai_provider = provider
@@ -1028,7 +1179,22 @@ class JarvisDashboard(QMainWindow):
                 if self._settings.auto_speak_responses and self._voice_manager.has_real_speaker():
                     self._voice_manager.enqueue_speech(decision.reply)
             else:
-                self._dispatch_ai_query(text)
+                # Allow spoken hands-free confirmation or mobile WhatsApp/Insta/LinkedIn commands from Desktop mic too
+                pending_mob = bool(self._mobile_coordinator.bridge_status().get("pending_actions"))
+                mob_confirm = match_confirmation_intent(text) if pending_mob else None
+                mob_route = parse_mobile_command(text) if mob_confirm is None else None
+                if mob_confirm is not None or (mob_route is not None and mob_route.handled):
+                    mob_res = self._mobile_coordinator.process_command(text)
+                    mob_reply = str(mob_res.get("reply") or "")
+                    self._memory.add_user_message(text)
+                    self._memory.add_assistant_message(mob_reply, provider="mobile", model="phone_agent")
+                    self._center_panel.add_message("JARVIS", mob_reply, meta_suffix="PHONE AGENT")
+                    self._sync_core_telemetry()
+                    self._right_panel.push_activity("OK", mob_reply.splitlines()[0][:55])
+                    if self._settings.auto_speak_responses and self._voice_manager.has_real_speaker():
+                        self._voice_manager.enqueue_speech(mob_reply)
+                else:
+                    self._dispatch_ai_query(text)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self._telemetry_timer.stop()
@@ -1041,6 +1207,8 @@ class JarvisDashboard(QMainWindow):
         self._wake_listener.stop()
         self._gesture_ctrl.shutdown()
         self._voice_manager.shutdown()
+        if self._mobile_server is not None:
+            self._mobile_server.stop()
         super().closeEvent(event)
 
     def toggle_fullscreen(self) -> None:

@@ -70,6 +70,16 @@ $env:QT_QPA_PLATFORM="offscreen"; .\.venv\Scripts\python.exe -X faulthandler -m 
 
 ---
 
+## Mobile Companion & Full-Access Android Phone Agent (`mobile/`)
+
+JARVIS now includes a **mobile-first Obsidian Aurora Glass HUD (PWA)** + **Android UI Automation Agent**:
+
+- **Mobile Web App / PWA (`mobile/webapp/`)**: Hosted automatically on LAN (`http://<pc-ip>:8765/?token=...`, clickable `PHONE` button in the bottom dock). Supports Chrome Android **Add to Home Screen**, Web Speech voice input (English/Hinglish/Hindi), spoken replies, hands-free confirmation (`"Yes bhejdo"` / `"Naa"`), isolated **Combat Red AI Core**, app launcher grid, screen node scanner, and **1-Tap Confirmation Preview Cards** before sending WhatsApp messages, Instagram comments/posts, LinkedIn posts/profile edits, or phone calls.
+- **Universal Standalone Android APK (`releases/JarvisPhoneAgent.apk` | `mobile/android_companion/`)**: Native Kotlin app (`JarvisLocalEngine`, `JarvisAccessibilityService`, `JarvisWakeService`, `JarvisBootAndUnlockReceiver`, `JarvisBridgeClient`) bundling the Obsidian Glass HUD inside `assets/webapp/`. Contains **zero developer credentials or personal data** and works on **any Android phone** either **100% standalone** (controlling that phone's installed apps directly, with optional per-device Gemini key saved only on that phone) or paired with any Desktop JARVIS server. Enable **`ACC`** (Accessibility) & **`OVERLAY`** (*Display over other apps*) in-app so saying **"Hey Jarvis"** / **"Suno Jarvis"** after unlocking opens JARVIS automatically. *(Direct APK: [JarvisPhoneAgent.apk](https://github.com/satish166/jarvis/raw/main/releases/JarvisPhoneAgent.apk))*
+- **ADB Wireless/USB Bridge (`mobile/adb_controller.py`)**: Optional fallback using `android-tools-adb` (`uiautomator dump`, `monkey`, `input tap/text/swipe`) over USB or Wireless Debugging (`<ip>:<port>`).
+
+---
+
 ## Full Setup in One Prompt (Windows & Linux)
 
 Copy and paste the prompt below into Antigravity / your AI coding assistant on a fresh **Windows 10/11** or **Ubuntu Linux** machine inside an empty `jarvis/` folder to inspect the host, build/configure the full JARVIS assistant, install dependencies, and verify all tests:
